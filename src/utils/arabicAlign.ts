@@ -1,4 +1,5 @@
 import type {
+  AcousticAnalysis,
   EvaluatedAyah,
   EvaluatedWord,
   QuranAyah,
@@ -32,9 +33,10 @@ export function normalizeArabicWord(word: string): string {
 }
 
 /**
- * Computes normalized character similarity (0 to 1) via Levenshtein distance
- * so minor Uthmani vs standard Arabic ASR orthography differences (like silent alif or dagger alif)
- * are recognized accurately without falsely penalizing a student.
+ * Computes strict Quranic Arabic word similarity (0 to 1):
+ * - Catches real 1-letter Hifz mistakes like قل vs قال, يعلمون vs تعلمون, عليم vs عظيم (< 0.72)
+ * - Accurately accepts genuine Uthmani vs standard Arabic ASR orthography differences:
+ *   e.g., dagger alif (\u0670) in مَٰلِكِ/مالك, ٱلرَّحۡمَٰنِ/الرحمن, and Uthmani وٰ in ٱلصَّلَوٰةَ/الصلاة.
  */
 export function arabicWordSimilarity(expectedRaw: string, spokenRaw: string): number {
   const a = normalizeArabicWord(expectedRaw);
@@ -42,10 +44,22 @@ export function arabicWordSimilarity(expectedRaw: string, spokenRaw: string): nu
   if (!a || !b) return 0;
   if (a === b) return 1;
 
-  // Handle Uthmani omitted dagger-alif cases like الرحمن vs الرحمان, ذلك vs ذالك, هذا vs هاذا, الصرط vs الصراط
-  const stripAlef = (s: string) => s.replace(/\u0627/g, '');
-  if (stripAlef(a) === stripAlef(b) && Math.abs(a.length - b.length) <= 2) {
-    return 0.94;
+  // Accept Uthmani dagger-alif (\u0670) differences only when the Quranic word actually has \u0670
+  if (/\u0670/.test(expectedRaw)) {
+    const stripAlef = (s: string) => s.replace(/\u0627/g, '');
+    if (stripAlef(a) === stripAlef(b)) {
+      return 0.96;
+    }
+    // Handle Uthmani وٰ -> ا (e.g., الصلوة -> الصلاة, الحيوة -> الحياة, الزكوة -> الزكاة)
+    const uthmaniWawAsAlef = a.replace(/\u0648(\u0647?)$/g, '\u0627$1');
+    if (stripAlef(uthmaniWawAsAlef) === stripAlef(b)) {
+      return 0.96;
+    }
+  }
+
+  // Handle بِسۡمِ -> باسم and Uthmani إِبۡرَٰهِـۧمَ -> ابراهيم
+  if ((a === 'بسم' && b === 'باسم') || (a === 'ابرهم' && b === 'ابراهيم')) {
+    return 0.96;
   }
 
   const m = a.length;
@@ -65,7 +79,15 @@ export function arabicWordSimilarity(expectedRaw: string, spokenRaw: string): nu
 
   const dist = dp[n];
   const maxLen = Math.max(m, n);
-  return maxLen === 0 ? 0 : 1 - dist / maxLen;
+  if (maxLen === 0) return 0;
+
+  // Strict Hifz check: any consonant difference on words <= 9 chars (e.g. الضالين vs الظالمين,
+  // المؤمنون vs المؤمنين, يعلمون vs تعلمون, عليم vs عظيم, قل vs قال) must be caught as wrong.
+  const rawSim = 1 - dist / maxLen;
+  if (dist >= 1 && maxLen <= 9) {
+    return Math.min(rawSim, 0.65);
+  }
+  return rawSim;
 }
 
 export function splitArabicWords(text: string): string[] {
@@ -74,6 +96,36 @@ export function splitArabicWords(text: string): string[] {
     .split(/\s+/)
     .map((w) => w.trim())
     .filter((w) => normalizeArabicWord(w).length > 0);
+}
+
+/**
+ * Merges split Arabic vocative particle ("يا" + next word) when the target Uthmani text
+ * writes it joined (e.g. يَٰٓأَيُّهَا -> "يا أيها", يَٰقَوۡمِ -> "يا قوم").
+ */
+function normalizeSpokenForTarget(
+  spokenRaw: string[],
+  targetNorms: string[],
+): string[] {
+  const targetSet = new Set(targetNorms);
+  const merged: string[] = [];
+
+  for (let i = 0; i < spokenRaw.length; i++) {
+    const currNorm = normalizeArabicWord(spokenRaw[i]);
+    if (
+      (currNorm === 'يا' || currNorm === 'ها') &&
+      i + 1 < spokenRaw.length
+    ) {
+      const combinedNorm = currNorm + normalizeArabicWord(spokenRaw[i + 1]);
+      const combinedNoAlef = 'ي' + normalizeArabicWord(spokenRaw[i + 1]);
+      if (targetSet.has(combinedNorm) || targetSet.has(combinedNoAlef)) {
+        merged.push(spokenRaw[i] + spokenRaw[i + 1]);
+        i++;
+        continue;
+      }
+    }
+    merged.push(spokenRaw[i]);
+  }
+  return merged;
 }
 
 interface FlatTargetToken {
@@ -85,9 +137,12 @@ interface FlatTargetToken {
 
 /**
  * Detects immediately repeated / stuck words in the spoken stream
- * and returns deduplicated tokens while recording which positions were repeated.
+ * while preserving genuine consecutive duplicates present in the Quran (e.g., دَكًّا دَكًّا, صَفًّا صَفًّا).
  */
-function preprocessSpokenTokens(spokenRaw: string[]): {
+function preprocessSpokenTokens(
+  spokenRaw: string[],
+  expectedConsecutivePairs: Set<string>,
+): {
   tokens: string[];
   repeatedAt: Set<number>;
 } {
@@ -97,9 +152,12 @@ function preprocessSpokenTokens(spokenRaw: string[]): {
   for (let i = 0; i < spokenRaw.length; i++) {
     const curr = spokenRaw[i];
     const prev = tokens.length > 0 ? tokens[tokens.length - 1] : null;
-    if (prev && arabicWordSimilarity(prev, curr) >= 0.88) {
-      repeatedAt.add(tokens.length - 1);
-      continue;
+    if (prev && arabicWordSimilarity(prev, curr) >= 0.9) {
+      const pairKey = `${normalizeArabicWord(prev)}|${normalizeArabicWord(curr)}`;
+      if (!expectedConsecutivePairs.has(pairKey)) {
+        repeatedAt.add(tokens.length - 1);
+        continue;
+      }
     }
     tokens.push(curr);
   }
@@ -175,8 +233,21 @@ export function evaluateRecitationDeterministic(
     }
   });
 
-  const spokenRaw = splitArabicWords(transcribedArabic);
-  const { tokens: spokenTokens, repeatedAt } = preprocessSpokenTokens(spokenRaw);
+  const expectedConsecutivePairs = new Set<string>();
+  for (let k = 1; k < flatTargets.length; k++) {
+    if (flatTargets[k].norm === flatTargets[k - 1].norm) {
+      expectedConsecutivePairs.add(`${flatTargets[k - 1].norm}|${flatTargets[k].norm}`);
+    }
+  }
+
+  const spokenRaw = normalizeSpokenForTarget(
+    splitArabicWords(transcribedArabic),
+    flatTargets.map((t) => t.norm),
+  );
+  const { tokens: spokenTokens, repeatedAt } = preprocessSpokenTokens(
+    spokenRaw,
+    expectedConsecutivePairs,
+  );
 
   const m = flatTargets.length;
   const n = spokenTokens.length;
@@ -383,4 +454,94 @@ function detectConfidentTajweedHints(targetAyahs: QuranAyah[]): TajweedHint[] {
   }
 
   return hints;
+}
+
+export interface AcousticMetricsInput {
+  durationSeconds: number;
+  activeVoiceSeconds: number;
+  longestStretchSeconds: number;
+  usedWebAudio: boolean;
+  spokenWordCount: number;
+  targetAyahs: QuranAyah[];
+}
+
+export function buildAcousticAnalysis(input: AcousticMetricsInput): AcousticAnalysis {
+  const durationSeconds = Math.max(1, Number(input.durationSeconds.toFixed(1)));
+  const activeVoiceSeconds = Math.max(0, Number(input.activeVoiceSeconds.toFixed(1)));
+  const longestStretchSeconds = Math.max(0, Number(input.longestStretchSeconds.toFixed(1)));
+
+  const effectiveMinutes =
+    (input.usedWebAudio && activeVoiceSeconds >= 1.5 ? activeVoiceSeconds : durationSeconds) / 60;
+  const wordsPerMinute =
+    input.spokenWordCount > 0 && effectiveMinutes > 0
+      ? Math.round(input.spokenWordCount / effectiveMinutes)
+      : 0;
+
+  const hasMaddInTarget = input.targetAyahs.some((a) => /\u0653/.test(a.text));
+  const hasGhunnahInTarget = input.targetAyahs.some((a) => /[\u0646\u0645]\u0651/.test(a.text));
+
+  let paceStatus: AcousticAnalysis['paceStatus'] = 'good';
+  const tipsBn: string[] = [];
+
+  if (input.spokenWordCount >= 4 && durationSeconds >= 3) {
+    if (wordsPerMinute > 130) {
+      paceStatus = 'too_fast';
+      tipsBn.push(
+        `পড়ার গতি একটু দ্রুত (${toBnDigits(wordsPerMinute)} শব্দ/মিনিট) — প্রতিটি হরফ ও তাজবীদ স্পষ্ট করতে আরেকটু ধীরে পড়ো।`,
+      );
+    } else if (wordsPerMinute > 0 && wordsPerMinute < 28) {
+      paceStatus = 'too_slow';
+      tipsBn.push(
+        'মাঝে মাঝে দীর্ঘ বিরতি পড়েছে — আয়াতগুলো ভালোভাবে স্মরণ করে আরও সাবলীলভাবে পড়ার চেষ্টা করো।',
+      );
+    } else {
+      tipsBn.push(
+        `পড়ার গতি সুন্দর ও ভারসাম্যপূর্ণ (${toBnDigits(wordsPerMinute)} শব্দ/মিনিট)।`,
+      );
+    }
+  } else {
+    tipsBn.push(`মোট তিলাওয়াতের সময়: ${toBnDigits(durationSeconds)} সেকেন্ড।`);
+  }
+
+  let maddCheckStatus: AcousticAnalysis['maddCheckStatus'] = 'not_applicable';
+  if (hasMaddInTarget && input.usedWebAudio && activeVoiceSeconds >= 1) {
+    if (longestStretchSeconds >= 1.05) {
+      maddCheckStatus = 'good';
+      tipsBn.push(
+        `মাদ্দের স্থানে কণ্ঠ সুন্দরভাবে টেনে ধরা হয়েছে (সর্বোচ্চ টান ${toBnDigits(longestStretchSeconds)} সেকেন্ড)।`,
+      );
+    } else {
+      maddCheckStatus = 'needs_stretch';
+      tipsBn.push(
+        `এই অংশে বড় মাদ্দ (ٓ) আছে, কিন্তু কণ্ঠের একটানা টান কম ছিল (সর্বোচ্চ ${toBnDigits(longestStretchSeconds)} সেকেন্ড) — মাদ ৪ আলিফ টেনে পড়ো।`,
+      );
+    }
+  }
+
+  if (hasGhunnahInTarget && paceStatus === 'too_fast') {
+    tipsBn.push('তাশদীদযুক্ত নূন/মীমে (نّ/مّ) তাড়াহুড়ো না করে ১ আলিফ গুন্নাহ ধরে রাখো।');
+  }
+
+  const summaryBn =
+    maddCheckStatus === 'needs_stretch'
+      ? 'মাদ্দের টান আরও একটু দীর্ঘ করা প্রয়োজন।'
+      : paceStatus === 'too_fast'
+        ? 'পড়ার গতি কিছুটা দ্রুত ছিল, একটু ধীরে পড়লে আরও সুন্দর হবে।'
+        : paceStatus === 'too_slow'
+          ? 'মাঝে বিরতি বেশি হয়েছে, আরও সাবলীলভাবে পড়ো।'
+          : 'পড়ার গতি ও সময়ের ভারসাম্য খুব ভালো ছিল।';
+
+  return {
+    durationSeconds,
+    activeVoiceSeconds,
+    wordsPerMinute,
+    longestStretchSeconds,
+    hasMaddInTarget,
+    hasGhunnahInTarget,
+    paceStatus,
+    maddCheckStatus,
+    usedWebAudio: input.usedWebAudio,
+    summaryBn,
+    tipsBn,
+  };
 }

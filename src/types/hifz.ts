@@ -38,6 +38,20 @@ export interface TajweedHint {
   noteBn: string;
 }
 
+export interface AcousticAnalysis {
+  durationSeconds: number;
+  activeVoiceSeconds: number;
+  wordsPerMinute: number;
+  longestStretchSeconds: number;
+  hasMaddInTarget: boolean;
+  hasGhunnahInTarget: boolean;
+  paceStatus: 'good' | 'too_fast' | 'too_slow';
+  maddCheckStatus: 'good' | 'needs_stretch' | 'not_applicable';
+  usedWebAudio: boolean;
+  summaryBn: string;
+  tipsBn: string[];
+}
+
 export interface RecitationEvaluation {
   score: number;
   stars: number;
@@ -53,6 +67,7 @@ export interface RecitationEvaluation {
   overallFeedbackBn: string;
   source: 'gemini' | 'offline';
   weakAyahNumbers: number[];
+  acoustic?: AcousticAnalysis;
 }
 
 export interface Student {

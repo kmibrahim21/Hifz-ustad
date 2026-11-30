@@ -1,4 +1,4 @@
-import { CheckCircle2, RotateCcw, Send, Sparkles, Star } from 'lucide-react';
+import { AudioLines, CheckCircle2, RotateCcw, Send, Sparkles, Star } from 'lucide-react';
 import type { RecitationEvaluation } from '../types/hifz';
 import { toArabicDigits, toBnDigits } from '../utils/bangla';
 
@@ -33,7 +33,7 @@ export function RecitationResultCard({
           <div>
             <p className="text-xs font-medium text-[#476357]">
               তিলাওয়াত মূল্যায়ন
-              {evaluation.source === 'offline' ? ' · অফলাইন যাচাই' : ' · এআই উস্তাদ যাচাই'}
+              {evaluation.source === 'offline' ? ' · তাৎক্ষণিক যাচাই' : ' · এআই উস্তাদ যাচাই'}
             </p>
             <div className="flex items-baseline gap-2 mt-1">
               <span className={`text-4xl sm:text-5xl font-bold tabular-nums ${scoreTone}`}>
@@ -207,6 +207,38 @@ export function RecitationResultCard({
               </li>
             ))}
           </ul>
+        </div>
+      )}
+
+      {/* Free Web Audio API Pace & Stretch Analysis */}
+      {evaluation.acoustic && (
+        <div className="p-4 sm:p-5 bg-[#F4F8F5] border-t border-[#DDE7E2]">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div className="flex items-center gap-2 text-[#0B3D2E] font-semibold text-sm">
+              <AudioLines className="w-4 h-4 text-[#0B3D2E] shrink-0" />
+              <span>পড়ার গতি ও টান বিশ্লেষণ</span>
+            </div>
+            <span className="text-xs text-[#4C665B] tabular-nums">
+              সময় {toBnDigits(evaluation.acoustic.durationSeconds)} সে.
+              {evaluation.acoustic.wordsPerMinute > 0 && (
+                <> · গতি {toBnDigits(evaluation.acoustic.wordsPerMinute)} শব্দ/মি.</>
+              )}
+              {evaluation.acoustic.usedWebAudio &&
+                evaluation.acoustic.longestStretchSeconds > 0 && (
+                  <> · সর্বোচ্চ টান {toBnDigits(evaluation.acoustic.longestStretchSeconds)} সে.</>
+                )}
+            </span>
+          </div>
+          <p className="text-sm font-medium text-[#17352A]">
+            {evaluation.acoustic.summaryBn}
+          </p>
+          {evaluation.acoustic.tipsBn.length > 0 && (
+            <ul className="mt-2 space-y-1 text-xs sm:text-sm text-[#476357]">
+              {evaluation.acoustic.tipsBn.map((tip, idx) => (
+                <li key={idx}>• {tip}</li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 

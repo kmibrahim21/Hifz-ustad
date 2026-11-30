@@ -27,7 +27,11 @@ import type {
   SabakType,
   Student,
 } from '../types/hifz';
-import { evaluateRecitationDeterministic } from '../utils/arabicAlign';
+import {
+  buildAcousticAnalysis,
+  evaluateRecitationDeterministic,
+  splitArabicWords,
+} from '../utils/arabicAlign';
 import {
   calculateStreak,
   calculateWeeklyActiveDays,
@@ -62,11 +66,13 @@ interface SpeechRecognitionLike {
   lang: string;
   continuous: boolean;
   interimResults: boolean;
+  onaudiostart?: (() => void) | null;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+  abort?: () => void;
 }
 
 export interface PracticePreset {
@@ -133,12 +139,36 @@ export function StudentView({
   const [showManualInput, setShowManualInput] = useState<boolean>(false);
   const [manualArabicText, setManualArabicText] = useState<string>('');
 
+  const [voiceLevel, setVoiceLevel] = useState<number>(0);
+  const [isWebAudioActive, setIsWebAudioActive] = useState<boolean>(false);
+
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const transcriptRef = useRef<string>('');
+  const manualStopRef = useRef<boolean>(false);
   const timerRef = useRef<number | null>(null);
+
+  // Speech diagnostics & fallback refs
+  const speechErrorRef = useRef<string | null>(null);
+  const hadSpeechResultRef = useRef<boolean>(false);
+  const hadVoiceActivityRef = useRef<boolean>(false);
+  const restartSpeechRef = useRef<(() => void) | null>(null);
+
+  // Web Audio API acoustic measurement refs
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const audioSampleTimerRef = useRef<number | null>(null);
+  const webAudioDelayTimerRef = useRef<number | null>(null);
+  const webAudioStartingRef = useRef<boolean>(false);
+  const acousticStreamRef = useRef<MediaStream | null>(null);
+  const disableConcurrentAudioRef = useRef<boolean>(false);
+  const recordingStartMsRef = useRef<number>(0);
+  const activeVoiceMsRef = useRef<number>(0);
+  const currentStretchMsRef = useRef<number>(0);
+  const gapDipMsRef = useRef<number>(0);
+  const longestStretchMsRef = useRef<number>(0);
+  const usedWebAudioRef = useRef<boolean>(false);
 
   const activeStudent = useMemo(
     () => students.find((s) => s.id === activeStudentId) ?? students[0],
@@ -185,10 +215,132 @@ export function StudentView({
     };
   }, [selectedSurahId]);
 
+  const stopWebAudioMonitor = () => {
+    if (webAudioDelayTimerRef.current) {
+      window.clearTimeout(webAudioDelayTimerRef.current);
+      webAudioDelayTimerRef.current = null;
+    }
+    webAudioStartingRef.current = false;
+    if (audioSampleTimerRef.current) {
+      window.clearInterval(audioSampleTimerRef.current);
+      audioSampleTimerRef.current = null;
+    }
+    if (acousticStreamRef.current) {
+      acousticStreamRef.current.getTracks().forEach((t) => t.stop());
+      acousticStreamRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setIsWebAudioActive(false);
+    setVoiceLevel(0);
+  };
+
+  const startWebAudioMonitor = async (existingStream?: MediaStream) => {
+    if (disableConcurrentAudioRef.current && !existingStream) return;
+    if (manualStopRef.current && !existingStream) return;
+    if (audioSampleTimerRef.current || webAudioStartingRef.current) return;
+    if (typeof window === 'undefined') return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    try {
+      let stream = existingStream;
+      if (!stream) {
+        if (!navigator.mediaDevices?.getUserMedia) return;
+        webAudioStartingRef.current = true;
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        webAudioStartingRef.current = false;
+
+        if (manualStopRef.current || disableConcurrentAudioRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        acousticStreamRef.current = stream;
+      }
+
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
+      }
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      audioCtxRef.current = ctx;
+      usedWebAudioRef.current = true;
+      setIsWebAudioActive(true);
+
+      const data = new Uint8Array(analyser.fftSize);
+      const SAMPLE_MS = 50;
+      const VOICE_RMS_THRESHOLD = 0.018;
+
+      audioSampleTimerRef.current = window.setInterval(() => {
+        analyser.getByteTimeDomainData(data);
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i++) {
+          const centered = (data[i] - 128) / 128;
+          sumSq += centered * centered;
+        }
+        const rms = Math.sqrt(sumSq / data.length);
+        const pct = Math.min(100, Math.round(rms * 420));
+        setVoiceLevel(pct);
+
+        if (rms >= VOICE_RMS_THRESHOLD) {
+          hadVoiceActivityRef.current = true;
+          activeVoiceMsRef.current += SAMPLE_MS;
+          currentStretchMsRef.current += SAMPLE_MS;
+          gapDipMsRef.current = 0;
+          if (currentStretchMsRef.current > longestStretchMsRef.current) {
+            longestStretchMsRef.current = currentStretchMsRef.current;
+          }
+
+          // If mic hears clear speech for >=1.2s alongside SpeechRecognition yet 0 words arrived,
+          // release concurrent getUserMedia so SpeechRecognition gets exclusive OS mic access.
+          if (
+            !existingStream &&
+            !hadSpeechResultRef.current &&
+            activeVoiceMsRef.current >= 1200 &&
+            recognitionRef.current &&
+            !manualStopRef.current
+          ) {
+            disableConcurrentAudioRef.current = true;
+            usedWebAudioRef.current = false;
+            stopWebAudioMonitor();
+            try {
+              recognitionRef.current.stop();
+            } catch {
+              restartSpeechRef.current?.();
+            }
+          }
+        } else {
+          // Allow <= 100ms micro-dip so continuous Madd isn't split by consonant transition
+          gapDipMsRef.current += SAMPLE_MS;
+          if (gapDipMsRef.current > 100) {
+            currentStretchMsRef.current = 0;
+          }
+        }
+      }, SAMPLE_MS);
+    } catch {
+      // Optional enhancement: never block SpeechRecognition if Web Audio fails
+      stopWebAudioMonitor();
+    }
+  };
+
   // Cleanup audio stream on unmount
   useEffect(() => {
     return () => {
       if (timerRef.current) window.clearInterval(timerRef.current);
+      stopWebAudioMonitor();
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -258,6 +410,36 @@ export function StudentView({
     setErrorMsg('');
 
     try {
+      const cleanTranscript = browserTranscript.trim();
+      const durationSec =
+        recordingStartMsRef.current > 0
+          ? Math.max(1, (Date.now() - recordingStartMsRef.current) / 1000)
+          : Math.max(1, recordingSeconds);
+
+      // Primary 100% free, unlimited, API-key-free evaluation whenever SpeechRecognition or text captured Arabic words
+      if (cleanTranscript.length > 0) {
+        const result = evaluateRecitationDeterministic(
+          displayedAyahs,
+          cleanTranscript,
+          'offline',
+        );
+        if (recordingStartMsRef.current > 0) {
+          result.acoustic = buildAcousticAnalysis({
+            durationSeconds: durationSec,
+            activeVoiceSeconds: activeVoiceMsRef.current / 1000,
+            longestStretchSeconds: longestStretchMsRef.current / 1000,
+            usedWebAudio: usedWebAudioRef.current,
+            spokenWordCount: splitArabicWords(cleanTranscript).length,
+            targetAyahs: displayedAyahs,
+          });
+        }
+        setEvaluation(result);
+        setSubmitted(false);
+        setIsEvaluating(false);
+        return;
+      }
+
+      // Secondary fallback ONLY for browsers without Web Speech API (e.g. Firefox) when audio blob exists
       let audioBase64: string | undefined;
       let mimeType: string | undefined;
       if (audioBlob && audioBlob.size > 400) {
@@ -265,16 +447,35 @@ export function StudentView({
         mimeType = audioBlob.type || 'audio/webm';
       }
 
-      if (!audioBase64 && !browserTranscript.trim()) {
-        setErrorMsg('কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন।');
+      if (!audioBase64) {
+        const errCode = speechErrorRef.current;
+        if (errCode === 'network') {
+          setErrorMsg(
+            'ব্রাউজার থেকে আরবি স্পিচ সার্ভারে সংযোগ করা যায়নি (নেটওয়ার্ক/ব্রাউজার সীমাবদ্ধতা)। সরাসরি Google Chrome ব্রাউজারে খুলুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+          );
+          setShowManualInput(true);
+        } else if (errCode === 'audio-capture' || errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+          setErrorMsg(
+            'মাইক্রোফোন চালু করতে সমস্যা হয়েছে। অন্য অ্যাপ মাইক ব্যবহার করছে কিনা দেখুন ও ব্রাউজারে মাইকের অনুমতি দিন, অথবা নিচে আরবি লিখে যাচাই করুন।',
+          );
+          setShowManualInput(true);
+        } else if (hadVoiceActivityRef.current || activeVoiceMsRef.current >= 400) {
+          setErrorMsg(
+            'মাইকে আপনার কণ্ঠ শোনা গেছে, কিন্তু এই ব্রাউজারের আরবি স্পিচ শনাক্তকরণ কাজ করেনি। সরাসরি Google Chrome অ্যাপ ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+          );
+          setShowManualInput(true);
+        } else {
+          setErrorMsg(
+            'কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+          );
+        }
         setIsEvaluating(false);
         return;
       }
 
-      // Send to server-side Gemini transcription & evaluation endpoint when online
       if (navigator.onLine) {
         const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), 30000);
+        const timeoutId = window.setTimeout(() => controller.abort(), 25000);
         try {
           const resp = await fetch('/api/recite/evaluate', {
             method: 'POST',
@@ -283,7 +484,7 @@ export function StudentView({
             body: JSON.stringify({
               audioBase64,
               mimeType,
-              browserTranscript,
+              browserTranscript: cleanTranscript,
               targetAyahs: displayedAyahs,
               surahNameBn: surahMeta.nameBn,
             }),
@@ -295,6 +496,16 @@ export function StudentView({
 
           if (resp.ok && isJson) {
             const data = (await resp.json()) as RecitationEvaluation;
+            if (recordingStartMsRef.current > 0 && data.transcribedArabic) {
+              data.acoustic = buildAcousticAnalysis({
+                durationSeconds: durationSec,
+                activeVoiceSeconds: activeVoiceMsRef.current / 1000,
+                longestStretchSeconds: longestStretchMsRef.current / 1000,
+                usedWebAudio: usedWebAudioRef.current,
+                spokenWordCount: splitArabicWords(data.transcribedArabic).length,
+                targetAyahs: displayedAyahs,
+              });
+            }
             setEvaluation(data);
             setSubmitted(false);
             setIsEvaluating(false);
@@ -304,81 +515,91 @@ export function StudentView({
           const errData = isJson
             ? ((await resp.json().catch(() => ({}))) as { error?: string })
             : {};
-
-          // If browser speech recognition already captured Arabic text, allow offline deterministic evaluation
-          if (browserTranscript.trim().length > 0) {
-            const offlineResult = evaluateRecitationDeterministic(
-              displayedAyahs,
-              browserTranscript,
-              'offline',
-            );
-            setEvaluation(offlineResult);
-            setSubmitted(false);
-            setIsEvaluating(false);
-            return;
-          }
-
           setErrorMsg(
             errData.error ||
-              'তিলাওয়াত যাচাই করতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+              'এই ব্রাউজারে সরাসরি ভয়েস শনাক্ত হয়নি। অনুগ্রহ করে Chrome ব্রাউজার ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
           );
+          setShowManualInput(true);
           setIsEvaluating(false);
           return;
-        } catch (fetchErr) {
+        } catch {
           window.clearTimeout(timeoutId);
-          if (browserTranscript.trim().length > 0) {
-            const offlineResult = evaluateRecitationDeterministic(
-              displayedAyahs,
-              browserTranscript,
-              'offline',
-            );
-            setEvaluation(offlineResult);
-            setSubmitted(false);
-            setIsEvaluating(false);
-            return;
-          }
-          const isTimeout =
-            fetchErr instanceof DOMException && fetchErr.name === 'AbortError';
           setErrorMsg(
-            isTimeout
-              ? 'সার্ভার থেকে উত্তর আসতে দেরি হচ্ছে। ছোট অংশে (২–৪ আয়াত) আবার চেষ্টা করুন।'
-              : 'সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি। ইন্টারনেট পরীক্ষা করে আবার চেষ্টা করুন অথবা নিচের আরবি লিখে যাচাই বিকল্প ব্যবহার করুন।',
+            'সরাসরি ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে Chrome/Android ব্রাউজারে চেষ্টা করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
           );
+          setShowManualInput(true);
           setIsEvaluating(false);
           return;
         }
       }
 
-      // True offline path using browser SpeechRecognition Arabic transcript
-      if (browserTranscript.trim().length > 0) {
-        const offlineResult = evaluateRecitationDeterministic(
-          displayedAyahs,
-          browserTranscript,
-          'offline',
-        );
-        setEvaluation(offlineResult);
-        setSubmitted(false);
-      } else {
-        setErrorMsg(
-          'ইন্টারনেট সংযোগ নেই এবং ব্রাউজার থেকে কোনো আরবি শব্দ শনাক্ত হয়নি। ইন্টারনেট চালু করে অথবা আবার স্পষ্ট করে পড়ুন।',
-        );
-      }
+      setErrorMsg(
+        'কোনো আরবি শব্দ শনাক্ত হয়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন।',
+      );
     } catch {
-      if (browserTranscript.trim().length > 0) {
-        const offlineResult = evaluateRecitationDeterministic(
-          displayedAyahs,
-          browserTranscript,
-          'offline',
-        );
-        setEvaluation(offlineResult);
-        setSubmitted(false);
-      } else {
-        setErrorMsg(
-          'অডিও প্রক্রিয়া করতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।',
-        );
-      }
+      setErrorMsg('অডিও প্রক্রিয়া করতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।');
     } finally {
       setIsEvaluating(false);
+    }
+  };
+
+  const startMediaRecorderFallback = async (): Promise<boolean> => {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      return false;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      return true;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (manualStopRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      mediaStreamRef.current = stream;
+
+      const preferredMime =
+        MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/webm')
+            ? 'audio/webm'
+            : MediaRecorder.isTypeSupported('audio/mp4')
+              ? 'audio/mp4'
+              : '';
+
+      const recorderOptions: MediaRecorderOptions = preferredMime
+        ? { mimeType: preferredMime, audioBitsPerSecond: 32000 }
+        : { audioBitsPerSecond: 32000 };
+      const recorder = new MediaRecorder(stream, recorderOptions);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+      recorder.start(250);
+      mediaRecorderRef.current = recorder;
+      void startWebAudioMonitor(stream);
+      setIsRecording(true);
+      if (!timerRef.current) {
+        timerRef.current = window.setInterval(() => {
+          setRecordingSeconds((s) => s + 1);
+        }, 1000);
+      }
+      return true;
+    } catch {
+      return false;
     }
   };
 
@@ -390,120 +611,221 @@ export function StudentView({
     transcriptRef.current = '';
     audioChunksRef.current = [];
     setRecordingSeconds(0);
+    setVoiceLevel(0);
+    setIsWebAudioActive(false);
+    speechErrorRef.current = null;
+    hadSpeechResultRef.current = false;
+    hadVoiceActivityRef.current = false;
+    restartSpeechRef.current = null;
+    recordingStartMsRef.current = Date.now();
+    activeVoiceMsRef.current = 0;
+    currentStretchMsRef.current = 0;
+    gapDipMsRef.current = 0;
+    longestStretchMsRef.current = 0;
+    usedWebAudioRef.current = false;
 
-    let micStarted = false;
-
-    // 1. Start MediaRecorder for Gemini audio transcription (only when online and MediaRecorder available)
-    if (navigator.onLine && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-        mediaStreamRef.current = stream;
-
-        const preferredMime =
-          typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-            ? 'audio/webm;codecs=opus'
-            : typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm')
-              ? 'audio/webm'
-              : typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/mp4')
-                ? 'audio/mp4'
-                : '';
-
-        if (typeof MediaRecorder !== 'undefined') {
-          const recorderOptions: MediaRecorderOptions = preferredMime
-            ? { mimeType: preferredMime, audioBitsPerSecond: 32000 }
-            : { audioBitsPerSecond: 32000 };
-          const recorder = new MediaRecorder(stream, recorderOptions);
-
-          recorder.ondataavailable = (ev) => {
-            if (ev.data && ev.data.size > 0) {
-              audioChunksRef.current.push(ev.data);
-            }
-          };
-          recorder.start(250);
-          mediaRecorderRef.current = recorder;
-          micStarted = true;
-        }
-      } catch {
-        setErrorMsg(
-          'মাইক্রোফোনের অনুমতি পাওয়া যায়নি। ব্রাউজার সেটিংস থেকে মাইক অনুমতি দিন অথবা নিচের বিকল্প ব্যবহার করুন।',
-        );
-        setShowManualInput(true);
-        return;
-      }
-    }
-
-    // 2. Start browser SpeechRecognition (ar-SA) for instant live Arabic preview & offline resilience
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
       webkitSpeechRecognition?: new () => SpeechRecognitionLike;
     };
     const SpeechRecCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
 
+    // 1. Primary path (100% Free, No API Key, Unlimited): Browser SpeechRecognition (ar-SA)
     if (SpeechRecCtor) {
       try {
-        const rec = new SpeechRecCtor();
-        rec.lang = 'ar-SA';
-        rec.continuous = true;
-        rec.interimResults = true;
+        manualStopRef.current = false;
+        let accumulatedFinal = '';
+        let switchedToFallback = false;
 
-        let finalSoFar = '';
-        rec.onresult = (event) => {
-          let interim = '';
-          for (let i = event.resultIndex; i < event.results.length; i++) {
-            const chunk = event.results[i][0]?.transcript ?? '';
-            if (event.results[i].isFinal) {
-              finalSoFar += `${chunk} `;
-            } else {
-              interim += chunk;
+        const launchRecognizer = () => {
+          if (manualStopRef.current || switchedToFallback) return;
+          const rec = new SpeechRecCtor();
+          rec.lang = 'ar-SA';
+          rec.continuous = true;
+          rec.interimResults = true;
+
+          let sessionFinal = '';
+          let sessionLatest = '';
+
+          rec.onaudiostart = () => {
+            if (
+              !manualStopRef.current &&
+              !switchedToFallback &&
+              !disableConcurrentAudioRef.current &&
+              !webAudioDelayTimerRef.current &&
+              !audioSampleTimerRef.current
+            ) {
+              // Wait 250ms after SpeechRecognition opens the mic before attaching Web Audio analyser
+              webAudioDelayTimerRef.current = window.setTimeout(() => {
+                webAudioDelayTimerRef.current = null;
+                if (!manualStopRef.current && !switchedToFallback && !disableConcurrentAudioRef.current) {
+                  void startWebAudioMonitor();
+                }
+              }, 250);
             }
-          }
-          const combined = `${finalSoFar}${interim}`.trim();
-          transcriptRef.current = combined;
-          setLiveTranscript(combined);
+          };
+
+          rec.onresult = (event) => {
+            let interim = '';
+            sessionFinal = '';
+            for (let i = 0; i < event.results.length; i++) {
+              const chunk = event.results[i][0]?.transcript ?? '';
+              if (event.results[i].isFinal) {
+                sessionFinal += `${chunk} `;
+              } else {
+                interim += chunk;
+              }
+            }
+            sessionLatest = `${sessionFinal}${interim}`.trim();
+            if (sessionLatest) {
+              hadSpeechResultRef.current = true;
+            }
+            const combined = `${accumulatedFinal}${sessionLatest}`.trim();
+            if (combined || !transcriptRef.current) {
+              transcriptRef.current = combined;
+              setLiveTranscript(combined);
+            }
+          };
+
+          rec.onerror = (ev) => {
+            if (ev.error === 'no-speech') {
+              return;
+            }
+
+            // If Web Audio monitor was starting or active and caused audio-capture/aborted, release Web Audio immediately
+            if (
+              (ev.error === 'audio-capture' || ev.error === 'aborted') &&
+              (acousticStreamRef.current || webAudioStartingRef.current || webAudioDelayTimerRef.current)
+            ) {
+              disableConcurrentAudioRef.current = true;
+              usedWebAudioRef.current = false;
+              stopWebAudioMonitor();
+              return;
+            }
+
+            if (ev.error === 'not-allowed') {
+              speechErrorRef.current = 'not-allowed';
+              manualStopRef.current = true;
+              stopWebAudioMonitor();
+              setErrorMsg(
+                'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। ব্রাউজার থেকে মাইক অনুমতি দিন অথবা নিচের বিকল্প ব্যবহার করুন।',
+              );
+              setShowManualInput(true);
+              setIsRecording(false);
+              if (timerRef.current) {
+                window.clearInterval(timerRef.current);
+                timerRef.current = null;
+              }
+              return;
+            }
+
+            // Fatal SpeechRecognition errors (network / service-not-allowed / language-not-supported / unrecoverable audio-capture):
+            // Switch smoothly to MediaRecorder fallback so user audio isn't lost.
+            if (
+              ev.error === 'network' ||
+              ev.error === 'service-not-allowed' ||
+              ev.error === 'language-not-supported' ||
+              ev.error === 'audio-capture'
+            ) {
+              speechErrorRef.current = ev.error;
+              switchedToFallback = true;
+              recognitionRef.current = null;
+              stopWebAudioMonitor();
+              try {
+                rec.abort?.();
+              } catch {
+                // ignore
+              }
+              void startMediaRecorderFallback().then((started) => {
+                if (!started && !manualStopRef.current) {
+                  manualStopRef.current = true;
+                  setIsRecording(false);
+                  if (timerRef.current) {
+                    window.clearInterval(timerRef.current);
+                    timerRef.current = null;
+                  }
+                  setErrorMsg(
+                    ev.error === 'network'
+                      ? 'স্পিচ সার্ভিসে সংযোগ পাওয়া যায়নি। Google Chrome ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।'
+                      : 'মাইক্রোফোন চালু করা যায়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
+                  );
+                  setShowManualInput(true);
+                }
+              });
+            }
+          };
+
+          rec.onend = () => {
+            if (sessionFinal.trim()) {
+              accumulatedFinal = `${accumulatedFinal}${sessionFinal}`;
+            } else if (sessionLatest.trim()) {
+              accumulatedFinal = `${accumulatedFinal}${sessionLatest} `;
+            }
+            if (!manualStopRef.current && !switchedToFallback) {
+              try {
+                launchRecognizer();
+              } catch {
+                // Stop gracefully if browser blocks restart
+              }
+            }
+          };
+
+          rec.start();
+          recognitionRef.current = rec;
         };
-        rec.onerror = () => {
-          // Audio recording still continues cleanly for Gemini transcription
-        };
-        rec.start();
-        recognitionRef.current = rec;
-        micStarted = true;
+
+        restartSpeechRef.current = launchRecognizer;
+        launchRecognizer();
+        setIsRecording(true);
+        timerRef.current = window.setInterval(() => {
+          setRecordingSeconds((s) => s + 1);
+        }, 1000);
+        return;
       } catch {
-        // Continue with MediaRecorder if SpeechRecognition fails
+        // Fall through to MediaRecorder fallback if SpeechRecognition constructor fails
       }
     }
 
-    if (!micStarted) {
-      setErrorMsg('এই ব্রাউজারে মাইক্রোফোন রেকর্ডিং সমর্থিত নয়। নিচের বিকল্প দিয়ে যাচাই করুন।');
-      setShowManualInput(true);
+    // 2. Fallback ONLY for browsers without Web Speech API (e.g., Firefox)
+    const fallbackOk = await startMediaRecorderFallback();
+    if (fallbackOk) {
       return;
     }
 
-    setIsRecording(true);
-    timerRef.current = window.setInterval(() => {
-      setRecordingSeconds((s) => s + 1);
-    }, 1000);
+    setErrorMsg('মাইক্রোফোন চালু করা যায়নি বা এই ব্রাউজারে সমর্থিত নয়। অনুগ্রহ করে Google Chrome ব্যবহার করুন বা নিচে আরবি লিখে যাচাই করুন।');
+    setShowManualInput(true);
   };
 
   const stopRecitation = () => {
     setIsRecording(false);
+    manualStopRef.current = true;
+    stopWebAudioMonitor();
     if (timerRef.current) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
 
-    if (recognitionRef.current) {
+    const activeRec = recognitionRef.current;
+    if (activeRec) {
+      let finished = false;
+      const finalize = () => {
+        if (finished) return;
+        finished = true;
+        recognitionRef.current = null;
+        runEvaluation(null, transcriptRef.current);
+      };
+      const safetyTimer = window.setTimeout(finalize, 650);
+      activeRec.onend = () => {
+        window.clearTimeout(safetyTimer);
+        finalize();
+      };
       try {
-        recognitionRef.current.stop();
+        activeRec.stop();
       } catch {
-        // ignore
+        window.clearTimeout(safetyTimer);
+        finalize();
       }
-      recognitionRef.current = null;
+      return;
     }
 
     const recorder = mediaRecorderRef.current;
@@ -533,6 +855,8 @@ export function StudentView({
       setErrorMsg('যাচাই করার জন্য আরবি তিলাওয়াত লিখুন।');
       return;
     }
+    recordingStartMsRef.current = 0;
+    usedWebAudioRef.current = false;
     runEvaluation(null, manualArabicText.trim());
   };
 
@@ -843,6 +1167,18 @@ export function StudentView({
                 ? 'শুনছি... স্পষ্ট কণ্ঠে তিলাওয়াত শেষ করে লাল বাটনে চাপ দিন।'
                 : 'এক হাতে সহজেই বাটনে চাপ দিয়ে তিলাওয়াত শুরু করুন'}
             </p>
+
+            {/* Live voice wave level meter when Web Audio API is active */}
+            {isRecording && isWebAudioActive && (
+              <div className="mt-2.5 max-w-[220px] mx-auto" aria-hidden="true">
+                <div className="h-1.5 w-full rounded-full bg-[#E5EFEA] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#0B3D2E] transition-all duration-75"
+                    style={{ width: `${Math.max(8, voiceLevel)}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {/* Live transcript preview while speaking */}
             {isRecording && liveTranscript && (

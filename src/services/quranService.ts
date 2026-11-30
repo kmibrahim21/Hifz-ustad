@@ -25,23 +25,33 @@ export async function fetchVerifiedSurah(surahId: number): Promise<QuranSurahDat
     // Ignore storage read errors
   }
 
-  // Fetch verified Tanzil Uthmani text from local server endpoint
-  try {
-    const response = await fetch(`/api/quran/surah/${surahId}`);
-    if (!response.ok) return null;
-    const data = (await response.json()) as QuranSurahData;
-    if (!data || !Array.isArray(data.verses) || data.verses.length === 0) {
-      return null;
-    }
+  // Load verified Tanzil Uthmani JSON from static /public/quran first (works with zero backend),
+  // then fall back to /api/quran/surah/:id if needed.
+  const endpoints = [`/quran/${surahId}.json`, `/api/quran/surah/${surahId}`];
 
-    memoryCache.set(surahId, data);
+  for (const url of endpoints) {
     try {
-      localStorage.setItem(`${CACHE_PREFIX}${surahId}`, JSON.stringify(data));
+      const response = await fetch(url);
+      if (!response.ok) continue;
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) continue;
+
+      const data = (await response.json()) as QuranSurahData;
+      if (!data || !Array.isArray(data.verses) || data.verses.length === 0) {
+        continue;
+      }
+
+      memoryCache.set(surahId, data);
+      try {
+        localStorage.setItem(`${CACHE_PREFIX}${surahId}`, JSON.stringify(data));
+      } catch {
+        // Ignore quota exceeded on low-end phones
+      }
+      return data;
     } catch {
-      // Ignore quota exceeded on low-end phones
+      // Try next source
     }
-    return data;
-  } catch {
-    return null;
   }
+
+  return null;
 }
