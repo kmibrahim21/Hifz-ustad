@@ -1,0 +1,6 @@
+{
+  "name": "AI Hifz Ustad — হিফজ এআই উস্তাদ",
+  "description": "বাংলাদেশের মাদ্রাসা ও হিফজ ছাত্রদের জন্য ফ্রি, মোবাইল-বান্ধব এআই হিফজ উস্তাদ — তিলাওয়াত যাচাই, তাজবীদ দিকনির্দেশনা ও সবক রেজিস্টার।",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

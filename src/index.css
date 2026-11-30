@@ -1,0 +1,62 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-bangla: 'Hind Siliguri', system-ui, -apple-system, sans-serif;
+    --font-quran: 'Amiri Quran', 'Scheherazade New', 'Traditional Arabic', serif;
+  }
+
+  html {
+    font-family: var(--font-bangla);
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: #FAFBF9;
+    color: #11261E;
+    min-height: 100dvh;
+  }
+}
+
+.font-quran {
+  font-family: var(--font-quran);
+  direction: rtl;
+  unicode-bidi: isolate;
+  font-feature-settings: "liga" 1, "calt" 1, "mark" 1, "mkmk" 1;
+}
+
+.font-bangla {
+  font-family: var(--font-bangla);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle Islamic geometric motif for header and mushaf border */
+.islamic-pattern-subtle {
+  background-image: radial-gradient(rgba(201, 154, 59, 0.14) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+@keyframes mic-ripple {
+  0% {
+    transform: scale(1);
+    opacity: 0.45;
+  }
+  100% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+}
+
+.animate-mic-ripple {
+  animation: mic-ripple 1.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-mic-ripple {
+    animation: none;
+  }
+}

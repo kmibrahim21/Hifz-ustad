@@ -1,0 +1,386 @@
+import type {
+  EvaluatedAyah,
+  EvaluatedWord,
+  QuranAyah,
+  RecitationEvaluation,
+  TajweedHint,
+} from '../types/hifz';
+import { toBnDigits } from './bangla';
+
+/**
+ * Strips Uthmani diacritics, pause marks, and normalizes Arabic letter variants
+ * ONLY for deterministic word-by-word comparison. Never used to alter displayed Quran text.
+ */
+export function normalizeArabicWord(word: string): string {
+  return (
+    word
+      // Remove Quranic annotation signs, rub el hizb, sajdah, small high/low marks
+      .replace(/[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640\u08D3-\u08FF]/g, '')
+      // Remove punctuation & non-Arabic symbols
+      .replace(/[^\u0621-\u064A\u0671]/g, '')
+      // Normalize Alef Wasla, Alef with Hamza/Madda -> plain Alef
+      .replace(/[\u0622\u0623\u0625\u0671]/g, '\u0627')
+      // Normalize Ya / Alef Maqsura
+      .replace(/\u0649/g, '\u064A')
+      // Normalize Teh Marbuta -> Heh
+      .replace(/\u0629/g, '\u0647')
+      // Normalize Waw/Yeh with hamza
+      .replace(/\u0624/g, '\u0648')
+      .replace(/\u0626/g, '\u064A')
+      .trim()
+  );
+}
+
+/**
+ * Computes normalized character similarity (0 to 1) via Levenshtein distance
+ * so minor Uthmani vs standard Arabic ASR orthography differences (like silent alif or dagger alif)
+ * are recognized accurately without falsely penalizing a student.
+ */
+export function arabicWordSimilarity(expectedRaw: string, spokenRaw: string): number {
+  const a = normalizeArabicWord(expectedRaw);
+  const b = normalizeArabicWord(spokenRaw);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+
+  // Handle Uthmani omitted dagger-alif cases like الرحمن vs الرحمان, ذلك vs ذالك, هذا vs هاذا, الصرط vs الصراط
+  const stripAlef = (s: string) => s.replace(/\u0627/g, '');
+  if (stripAlef(a) === stripAlef(b) && Math.abs(a.length - b.length) <= 2) {
+    return 0.94;
+  }
+
+  const m = a.length;
+  const n = b.length;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, i) => i);
+
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+
+  const dist = dp[n];
+  const maxLen = Math.max(m, n);
+  return maxLen === 0 ? 0 : 1 - dist / maxLen;
+}
+
+export function splitArabicWords(text: string): string[] {
+  return text
+    .trim()
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => normalizeArabicWord(w).length > 0);
+}
+
+interface FlatTargetToken {
+  ayahIndex: number;
+  ayahNumber: number;
+  raw: string;
+  norm: string;
+}
+
+/**
+ * Detects immediately repeated / stuck words in the spoken stream
+ * and returns deduplicated tokens while recording which positions were repeated.
+ */
+function preprocessSpokenTokens(spokenRaw: string[]): {
+  tokens: string[];
+  repeatedAt: Set<number>;
+} {
+  const tokens: string[] = [];
+  const repeatedAt = new Set<number>();
+
+  for (let i = 0; i < spokenRaw.length; i++) {
+    const curr = spokenRaw[i];
+    const prev = tokens.length > 0 ? tokens[tokens.length - 1] : null;
+    if (prev && arabicWordSimilarity(prev, curr) >= 0.88) {
+      repeatedAt.add(tokens.length - 1);
+      continue;
+    }
+    tokens.push(curr);
+  }
+
+  return { tokens, repeatedAt };
+}
+
+export function buildAyahFeedbackBn(
+  missed: number,
+  wrong: number,
+  repeated: number,
+  total: number,
+): string {
+  if (total === 0) return 'যাচাই করা যায়নি।';
+  if (missed === 0 && wrong === 0 && repeated === 0) {
+    return 'মাশাআল্লাহ! এই আয়াতটি সম্পূর্ণ শুদ্ধ হয়েছে।';
+  }
+  if (missed === total) {
+    return 'এই আয়াতটি পড়া হয়নি বা শোনা যায়নি, আবার পড়ো।';
+  }
+
+  const parts: string[] = [];
+  if (missed > 0) parts.push(`${toBnDigits(missed)}টি শব্দ ছুটে গেছে`);
+  if (wrong > 0) parts.push(`${toBnDigits(wrong)}টি শব্দ ভুল হয়েছে`);
+  if (repeated > 0) parts.push(`${toBnDigits(repeated)}টি শব্দে আটকে/পুনরাবৃত্তি হয়েছে`);
+
+  return `এই আয়াতে ${parts.join(' এবং ')}, আবার পড়ো।`;
+}
+
+export function buildOverallFeedbackBn(score: number, mistakesCount: number): string {
+  if (score >= 95 && mistakesCount === 0) {
+    return 'মাশাআল্লাহ! অসাধারণ ও নির্ভুল তিলাওয়াত হয়েছে। আল্লাহ তোমার হিফজে বরকত দিন।';
+  }
+  if (score >= 85) {
+    return 'খুব সুন্দর তিলাওয়াত হয়েছে! ছোট যে দু-একটি ভুল আছে তা একবার দেখে নিলেই একদম পাকা হয়ে যাবে।';
+  }
+  if (score >= 70) {
+    return 'ভালো চেষ্টা করেছ! কমলা ও লাল রঙের শব্দগুলো কয়েকবার দেখে নিয়ে আবার তিলাওয়াত করো।';
+  }
+  if (score >= 40) {
+    return 'এই অংশটি এখনো পুরোপুরি মুখস্থ হয়নি। আয়াতগুলো ধীরে ধীরে দেখে কয়েকবার পড়ে আবার চেষ্টা করো।';
+  }
+  return 'তিলাওয়াত স্পষ্ট শোনা যায়নি বা অনেক শব্দ ছুটে গেছে। শান্ত পরিবেশে স্পষ্ট কণ্ঠে আবার চেষ্টা করো।';
+}
+
+export function scoreToStars(score: number): number {
+  if (score >= 92) return 5;
+  if (score >= 80) return 4;
+  if (score >= 65) return 3;
+  if (score >= 45) return 2;
+  return 1;
+}
+
+/**
+ * Deterministic Needleman-Wunsch word alignment between verified Quran ayahs
+ * and a spoken Arabic transcription.
+ */
+export function evaluateRecitationDeterministic(
+  targetAyahs: QuranAyah[],
+  transcribedArabic: string,
+  source: 'gemini' | 'offline' = 'offline',
+): RecitationEvaluation {
+  const flatTargets: FlatTargetToken[] = [];
+  targetAyahs.forEach((ayah, ayahIndex) => {
+    const words = splitArabicWords(ayah.text);
+    for (const raw of words) {
+      flatTargets.push({
+        ayahIndex,
+        ayahNumber: ayah.number,
+        raw,
+        norm: normalizeArabicWord(raw),
+      });
+    }
+  });
+
+  const spokenRaw = splitArabicWords(transcribedArabic);
+  const { tokens: spokenTokens, repeatedAt } = preprocessSpokenTokens(spokenRaw);
+
+  const m = flatTargets.length;
+  const n = spokenTokens.length;
+
+  // DP alignment: dp[i][j] = best score aligning first i target words with first j spoken words
+  const MATCH_SCORE = 3;
+  const SUB_PENALTY = -1.5;
+  const GAP_TARGET = -2; // missed word
+  const GAP_SPOKEN = -1.5; // extra spoken word
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  const trace: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  // trace: 1 = diag (align), 2 = up (target missed), 3 = left (extra spoken)
+
+  for (let i = 1; i <= m; i++) {
+    dp[i][0] = i * GAP_TARGET;
+    trace[i][0] = 2;
+  }
+  for (let j = 1; j <= n; j++) {
+    dp[0][j] = j * GAP_SPOKEN;
+    trace[0][j] = 3;
+  }
+
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const sim = arabicWordSimilarity(flatTargets[i - 1].raw, spokenTokens[j - 1]);
+      const diagScore =
+        dp[i - 1][j - 1] + (sim >= 0.72 ? MATCH_SCORE * sim : SUB_PENALTY + sim);
+      const upScore = dp[i - 1][j] + GAP_TARGET;
+      const leftScore = dp[i][j - 1] + GAP_SPOKEN;
+
+      if (diagScore >= upScore && diagScore >= leftScore) {
+        dp[i][j] = diagScore;
+        trace[i][j] = 1;
+      } else if (upScore >= leftScore) {
+        dp[i][j] = upScore;
+        trace[i][j] = 2;
+      } else {
+        dp[i][j] = leftScore;
+        trace[i][j] = 3;
+      }
+    }
+  }
+
+  // Backtrack to assign status for each target token
+  const alignedWords: EvaluatedWord[] = new Array(m);
+  let i = m;
+  let j = n;
+
+  while (i > 0 || j > 0) {
+    const dir = trace[i][j];
+    if (i > 0 && j > 0 && dir === 1) {
+      const expected = flatTargets[i - 1].raw;
+      const spoken = spokenTokens[j - 1];
+      const sim = arabicWordSimilarity(expected, spoken);
+      const wasRepeated = repeatedAt.has(j - 1);
+
+      if (sim >= 0.72) {
+        alignedWords[i - 1] = {
+          expected,
+          spoken,
+          status: wasRepeated ? 'repeated' : 'correct',
+        };
+      } else {
+        alignedWords[i - 1] = {
+          expected,
+          spoken,
+          status: 'wrong',
+        };
+      }
+      i--;
+      j--;
+    } else if (i > 0 && (j === 0 || dir === 2)) {
+      alignedWords[i - 1] = {
+        expected: flatTargets[i - 1].raw,
+        status: 'missed',
+      };
+      i--;
+    } else {
+      // Extra spoken word: skip
+      j--;
+    }
+  }
+
+  // Group back by ayah
+  const ayahs: EvaluatedAyah[] = targetAyahs.map((ayah) => ({
+    ayahNumber: ayah.number,
+    originalText: ayah.text,
+    words: [],
+    correctCount: 0,
+    missedCount: 0,
+    wrongCount: 0,
+    repeatedCount: 0,
+    feedbackBn: '',
+  }));
+
+  flatTargets.forEach((tok, idx) => {
+    const w = alignedWords[idx] ?? { expected: tok.raw, status: 'missed' as const };
+    const bucket = ayahs[tok.ayahIndex];
+    bucket.words.push(w);
+    if (w.status === 'correct') bucket.correctCount++;
+    else if (w.status === 'missed') bucket.missedCount++;
+    else if (w.status === 'wrong') bucket.wrongCount++;
+    else if (w.status === 'repeated') bucket.repeatedCount++;
+  });
+
+  let correctWords = 0;
+  let missedWords = 0;
+  let wrongWords = 0;
+  let repeatedWords = 0;
+  const weakAyahNumbers: number[] = [];
+
+  for (const ayah of ayahs) {
+    correctWords += ayah.correctCount;
+    missedWords += ayah.missedCount;
+    wrongWords += ayah.wrongCount;
+    repeatedWords += ayah.repeatedCount;
+    ayah.feedbackBn = buildAyahFeedbackBn(
+      ayah.missedCount,
+      ayah.wrongCount,
+      ayah.repeatedCount,
+      ayah.words.length,
+    );
+    const ayahErrors = ayah.missedCount + ayah.wrongCount;
+    if (ayahErrors > 0 || ayah.repeatedCount > 1) {
+      weakAyahNumbers.push(ayah.ayahNumber);
+    }
+  }
+
+  const totalWords = flatTargets.length;
+  // Repeated words get partial credit (0.65) since the student eventually recalled the word
+  const weightedCorrect = correctWords + repeatedWords * 0.65;
+  const score = totalWords > 0 ? Math.max(0, Math.min(100, Math.round((weightedCorrect / totalWords) * 100))) : 0;
+  const mistakesCount = missedWords + wrongWords + repeatedWords;
+
+  return {
+    score,
+    stars: scoreToStars(score),
+    totalWords,
+    correctWords,
+    missedWords,
+    wrongWords,
+    repeatedWords,
+    mistakesCount,
+    transcribedArabic: transcribedArabic.trim(),
+    ayahs,
+    tajweedHints: detectConfidentTajweedHints(targetAyahs),
+    overallFeedbackBn: buildOverallFeedbackBn(score, mistakesCount),
+    source,
+    weakAyahNumbers,
+  };
+}
+
+/**
+ * Extracts up to 3 unmistakable, 100%-certain Tajweed reminders directly from Uthmani script markers:
+ * 1) Maddah sign (U+0653) -> মাদ
+ * 2) Nun or Mim with Shaddah (U+0651) -> গুন্নাহ
+ * 3) Qalqalah letters (ق ط ب ج د) carrying Uthmani sukun (U+06E1 or U+0652) -> ক্বলক্বলাহ
+ */
+function detectConfidentTajweedHints(targetAyahs: QuranAyah[]): TajweedHint[] {
+  const hints: TajweedHint[] = [];
+  const seenRules = new Set<string>();
+
+  for (const ayah of targetAyahs) {
+    const words = splitArabicWords(ayah.text);
+    for (const word of words) {
+      if (hints.length >= 3) return hints;
+
+      // Maddah sign (ٓ)
+      if (!seenRules.has('মাদ') && /\u0653/.test(word)) {
+        seenRules.add('মাদ');
+        hints.push({
+          rule: 'মাদ',
+          word,
+          ayahNumber: ayah.number,
+          noteBn: 'এই শব্দে মাদ্দের চিহ্ন আছে — টেনে পড়তে হবে।',
+        });
+        continue;
+      }
+
+      // Nun or Mim mushaddad (نّ or مّ — optional vowel before/after shaddah)
+      if (!seenRules.has('গুন্নাহ') && /[\u0646\u0645]\u0651/.test(word)) {
+        seenRules.add('গুন্নাহ');
+        hints.push({
+          rule: 'গুন্নাহ',
+          word,
+          ayahNumber: ayah.number,
+          noteBn: 'নূন বা মীম তাশদীদযুক্ত — নাকের বাঁশি দিয়ে এক আলিফ পরিমাণ গুন্নাহ করে পড়ুন।',
+        });
+        continue;
+      }
+
+      // Qalqalah letters with Uthmani sukun (ۡ U+06E1 or ْ U+0652)
+      if (!seenRules.has('ক্বলক্বলাহ') && /[\u0642\u0637\u0628\u062C\u062F][\u06E1\u0652]/.test(word)) {
+        seenRules.add('ক্বলক্বলাহ');
+        hints.push({
+          rule: 'ক্বলক্বলাহ',
+          word,
+          ayahNumber: ayah.number,
+          noteBn: 'সাকিনযুক্ত ক্বলক্বলার হরফ আছে — স্পষ্ট প্রতিধ্বনিসহ উচ্চারণ করুন।',
+        });
+      }
+    }
+  }
+
+  return hints;
+}
