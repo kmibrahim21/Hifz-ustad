@@ -26,6 +26,13 @@
   font-feature-settings: "liga" 1, "calt" 1, "mark" 1, "mkmk" 1;
 }
 
+.font-quran-nurani {
+  font-family: 'Scheherazade New', 'Amiri Quran', 'Traditional Arabic', serif;
+  direction: rtl;
+  unicode-bidi: isolate;
+  font-feature-settings: "liga" 1, "calt" 1, "mark" 1, "mkmk" 1;
+}
+
 .font-bangla {
   font-family: var(--font-bangla);
 }

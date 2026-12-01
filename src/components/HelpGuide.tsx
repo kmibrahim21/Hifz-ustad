@@ -23,16 +23,16 @@ export function HelpGuide() {
   return (
     <section
       aria-labelledby="help-guide-heading"
-      className="mt-8 bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-6"
+      className="mt-6 sm:mt-8 bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-6"
     >
-      <div className="flex items-center gap-2 text-[#0B3D2E] mb-4">
+      <div className="flex items-center gap-2 text-[#0B3D2E] mb-3.5 sm:mb-4">
         <HelpCircle className="w-5 h-5 text-[#B88A2E] shrink-0" />
         <h2 id="help-guide-heading" className="text-base sm:text-lg font-bold">
           কিভাবে ব্যবহার করবেন
         </h2>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
         {STEPS.map((item) => (
           <div
             key={item.step}

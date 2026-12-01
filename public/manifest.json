@@ -1,0 +1,25 @@
+{
+  "id": "/",
+  "name": "হিফজ এআই উস্তাদ — Deenora Tech",
+  "short_name": "হিফজ উস্তাদ",
+  "description": "বাংলাদেশের মাদ্রাসা ও হিফজ ছাত্রদের জন্য সম্পূর্ণ ফ্রি, মোবাইল-বান্ধব হিফজ সহায়ক — তিলাওয়াত যাচাই, তাজবীদ দিকনির্দেশনা ও সবক রেজিস্টার।",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#0B3D2E",
+  "background_color": "#FAFBF9",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

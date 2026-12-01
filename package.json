@@ -1,5 +1,5 @@
 {
-  "name": "react-example",
+  "name": "hifz-ustad-deenora-tech",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -13,15 +13,16 @@
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@huggingface/transformers": "^4.3.2",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
     "quran-json": "^3.1.2",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "recharts": "^3.11.3",
     "vite": "^8.3.0"
   },
   "devDependencies": {

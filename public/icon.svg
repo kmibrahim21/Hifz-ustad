@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="হিফজ এআই উস্তাদ">
+  <defs>
+    <linearGradient id="emeraldBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0E4B39" />
+      <stop offset="100%" stop-color="#072B20" />
+    </linearGradient>
+    <linearGradient id="goldAccent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E8C56E" />
+      <stop offset="100%" stop-color="#C99A3B" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed emerald background for crisp maskable & standard icon rendering -->
+  <rect width="512" height="512" rx="108" fill="url(#emeraldBg)" />
+
+  <!-- Subtle octagonal Islamic frame inside safe zone -->
+  <rect
+    x="58"
+    y="58"
+    width="396"
+    height="396"
+    rx="72"
+    fill="none"
+    stroke="#C99A3B"
+    stroke-opacity="0.38"
+    stroke-width="6"
+  />
+
+  <!-- Stylized Open Mushaf (Quran) in warm gold & ivory -->
+  <g transform="translate(256, 266)">
+    <!-- Left page -->
+    <path
+      d="M-12 -64 C-48 -78, -96 -74, -124 -56 L-124 72 C-92 54, -46 54, -12 72 Z"
+      fill="#FAFBF9"
+      stroke="url(#goldAccent)"
+      stroke-width="8"
+      stroke-linejoin="round"
+    />
+    <!-- Right page -->
+    <path
+      d="M12 -64 C48 -78, 96 -74, 124 -56 L124 72 C92 54, 46 54, 12 72 Z"
+      fill="#FAFBF9"
+      stroke="url(#goldAccent)"
+      stroke-width="8"
+      stroke-linejoin="round"
+    />
+    <!-- Center spine -->
+    <line x1="0" y1="-60" x2="0" y2="74" stroke="url(#goldAccent)" stroke-width="8" stroke-linecap="round" />
+    <!-- Text lines on left page -->
+    <path d="M-98 -30 H-32 M-98 -6 H-32 M-98 18 H-32" stroke="#0B3D2E" stroke-opacity="0.72" stroke-width="7" stroke-linecap="round" />
+    <!-- Text lines on right page -->
+    <path d="M32 -30 H98 M32 -6 H98 M32 18 H98" stroke="#0B3D2E" stroke-opacity="0.72" stroke-width="7" stroke-linecap="round" />
+    <!-- Subtle Rehal (book stand) base -->
+    <path
+      d="M-76 92 L0 74 L76 92"
+      fill="none"
+      stroke="url(#goldAccent)"
+      stroke-width="10"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <!-- 8-point star crest above the Mushaf -->
+  <g transform="translate(256, 134)" fill="url(#goldAccent)">
+    <rect x="-14" y="-14" width="28" height="28" rx="3" />
+    <rect x="-14" y="-14" width="28" height="28" rx="3" transform="rotate(45)" />
+    <circle cx="0" cy="0" r="6" fill="#0B3D2E" />
+  </g>
+</svg>

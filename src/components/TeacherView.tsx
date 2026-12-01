@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookMarked,
@@ -7,19 +7,27 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  Download,
+  MessageCircle,
   Minus,
+  Pencil,
   Phone,
   Play,
   Plus,
+  RotateCcw,
   Settings,
+  Trash2,
+  Upload,
   UserPlus,
   X,
 } from 'lucide-react';
 import { ALL_JUZ } from '../data/quranMeta';
-import type { MadrasaSettings, SabakRecord, Student } from '../types/hifz';
+import { createBackupJson, parseBackupJson } from '../services/storageService';
+import type { MadrasaSettings, PersonalKhatamState, SabakRecord, Student } from '../types/hifz';
 import {
   buildDailyWhatsAppReport,
   buildWeeklyWhatsAppReport,
+  buildWhatsAppShareUrl,
   formatBnDate,
   getLocalDateKey,
   getOffsetDateKey,
@@ -35,9 +43,18 @@ interface TeacherViewProps {
   students: Student[];
   records: SabakRecord[];
   settings: MadrasaSettings;
+  khatamState?: PersonalKhatamState;
   onAddStudent: (student: Omit<Student, 'id' | 'createdAt'>) => void;
   onUpdateStudent: (student: Student) => void;
+  onDeleteStudent: (studentId: string) => void;
   onUpdateSettings: (settings: MadrasaSettings) => void;
+  onClearAllData: () => void;
+  onRestoreBackup: (backup: {
+    students: Student[];
+    records: SabakRecord[];
+    settings?: MadrasaSettings;
+    personalKhatam?: PersonalKhatamState;
+  }) => void;
   onStartPractice: (preset: PracticePreset) => void;
 }
 
@@ -45,9 +62,13 @@ export function TeacherView({
   students,
   records,
   settings,
+  khatamState,
   onAddStudent,
   onUpdateStudent,
+  onDeleteStudent,
   onUpdateSettings,
+  onClearAllData,
+  onRestoreBackup,
   onStartPractice,
 }: TeacherViewProps) {
   const [filter, setFilter] = useState<DashboardFilter>('all');
@@ -63,6 +84,22 @@ export function TeacherView({
   const [newCompletedParas, setNewCompletedParas] = useState(0);
   const [newPhone, setNewPhone] = useState('');
   const [formError, setFormError] = useState('');
+
+  // Edit & Delete student state
+  const [editingStudentId, setEditingStudentId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editJamaat, setEditJamaat] = useState('');
+  const [editPara, setEditPara] = useState(1);
+  const [editPhone, setEditPhone] = useState('');
+  const [editError, setEditError] = useState('');
+  const [confirmDeleteStudentId, setConfirmDeleteStudentId] = useState<string | null>(null);
+
+  // Data management (Clear Demo / Backup & Restore) state
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [dataNotice, setDataNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(
+    null,
+  );
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   const todayKey = getLocalDateKey();
   const recentManzilWindow = useMemo(
@@ -198,6 +235,13 @@ export function TeacherView({
       setFormError('শ্রেণি বা জামাত লিখুন।');
       return;
     }
+    const alreadyExists = students.some(
+      (s) => s.name.trim() === trimmedName && s.jamaat.trim() === trimmedJamaat,
+    );
+    if (alreadyExists) {
+      setFormError('এই নামে ও জামাতে ছাত্র ইতিমধ্যে যুক্ত আছে।');
+      return;
+    }
     onAddStudent({
       name: trimmedName,
       jamaat: trimmedJamaat,
@@ -210,6 +254,105 @@ export function TeacherView({
     setNewCompletedParas(0);
     setFormError('');
     setShowAddForm(false);
+  };
+
+  const handleStartEditStudent = (student: Student) => {
+    setConfirmDeleteStudentId(null);
+    setEditingStudentId(student.id);
+    setEditName(student.name);
+    setEditJamaat(student.jamaat);
+    setEditPara(student.currentPara);
+    setEditPhone(student.guardianPhone ?? '');
+    setEditError('');
+  };
+
+  const handleSaveEditStudent = (e: React.FormEvent, original: Student) => {
+    e.preventDefault();
+    const trimmedName = editName.trim();
+    const trimmedJamaat = editJamaat.trim();
+    if (!trimmedName) {
+      setEditError('ছাত্রের নাম লিখুন।');
+      return;
+    }
+    if (!trimmedJamaat) {
+      setEditError('শ্রেণি বা জামাত লিখুন।');
+      return;
+    }
+    const duplicate = students.some(
+      (s) =>
+        s.id !== original.id &&
+        s.name.trim() === trimmedName &&
+        s.jamaat.trim() === trimmedJamaat,
+    );
+    if (duplicate) {
+      setEditError('এই নামে ও জামাতে আরেকজন ছাত্র ইতিমধ্যে আছে।');
+      return;
+    }
+    onUpdateStudent({
+      ...original,
+      name: trimmedName,
+      jamaat: trimmedJamaat,
+      currentPara: editPara,
+      guardianPhone: editPhone.trim() || undefined,
+    });
+    setEditingStudentId(null);
+    setEditError('');
+  };
+
+  const handleConfirmDeleteStudent = (studentId: string) => {
+    onDeleteStudent(studentId);
+    setConfirmDeleteStudentId(null);
+    if (editingStudentId === studentId) {
+      setEditingStudentId(null);
+    }
+    if (selectedStudentId === studentId) {
+      const next = students.find((s) => s.id !== studentId);
+      setSelectedStudentId(next?.id ?? '');
+    }
+  };
+
+  const handleExportBackup = () => {
+    const json = createBackupJson({
+      students,
+      records,
+      settings,
+      personalKhatam: khatamState,
+    });
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `hifz-ustad-backup-${getLocalDateKey()}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    setDataNotice({
+      type: 'success',
+      text: 'সব তথ্য JSON ব্যাকআপ হিসেবে ডাউনলোড হয়েছে।',
+    });
+  };
+
+  const handleRestoreFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseBackupJson(text);
+      onRestoreBackup(parsed);
+      setSelectedStudentId(parsed.students[0]?.id ?? '');
+      setConfirmClearAll(false);
+      setDataNotice({
+        type: 'success',
+        text: `সফলভাবে রিস্টোর হয়েছে (${toBnDigits(parsed.students.length)} জন ছাত্র, ${toBnDigits(parsed.records.length)}টি রেকর্ড)।`,
+      });
+    } catch {
+      setDataNotice({
+        type: 'error',
+        text: 'ব্যাকআপ ফাইলটি পড়া যায়নি। সঠিক Hifz Ustad JSON ফাইল নির্বাচন করুন।',
+      });
+    }
   };
 
   const reportText = useMemo(() => {
@@ -226,13 +369,13 @@ export function TeacherView({
   }, [selectedSummary, reportMode, settings]);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4 sm:space-y-5">
       {/* 4 Clickable Dashboard Metric Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
         <button
           type="button"
           onClick={() => setFilter(filter === 'gave_today' ? 'all' : 'gave_today')}
-          className={`p-4 rounded-2xl border text-left transition-colors cursor-pointer ${
+          className={`p-3.5 sm:p-4 rounded-2xl border text-left transition-colors cursor-pointer ${
             filter === 'gave_today'
               ? 'bg-[#0B3D2E] text-white border-[#0B3D2E]'
               : 'bg-white text-[#11261E] border-[#DDE7E2] hover:bg-[#F4F8F5]'
@@ -344,11 +487,11 @@ export function TeacherView({
         </button>
       </div>
 
-      {/* Main Split: Left Student List + Add Form | Right Selected Student Details + Settings */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left Column: Roster & Add Student */}
-        <div className="lg:col-span-5 space-y-4">
-          <section className="bg-white rounded-2xl border border-[#DDE7E2] overflow-hidden">
+      {/* Main Split: Left Student List + Settings | Right Selected Student Details */}
+      <div className="flex flex-col gap-4 lg:grid lg:grid-cols-12 lg:gap-5 lg:items-start">
+        {/* Left Column on Desktop (contents on mobile so Settings sits below Student Details) */}
+        <div className="contents lg:block lg:col-span-5 lg:space-y-4">
+          <section className="order-1 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] overflow-hidden">
             <div className="p-4 border-b border-[#EEF3F0] flex items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-[#0B3D2E]">
@@ -458,81 +601,249 @@ export function TeacherView({
             {/* Student Rows */}
             <div className="divide-y divide-[#EEF3F0]">
               {filteredSummaries.length === 0 ? (
-                <p className="p-6 text-center text-sm text-[#556E63]">
-                  এই বিভাগে কোনো ছাত্র নেই।
-                </p>
+                <div className="p-6 text-center space-y-2.5">
+                  <p className="text-sm text-[#556E63]">
+                    {students.length === 0
+                      ? 'এখনো কোনো ছাত্র যুক্ত করা হয়নি।'
+                      : 'এই বিভাগে কোনো ছাত্র নেই।'}
+                  </p>
+                  {students.length === 0 && !showAddForm && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAddForm(true)}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                      <span>প্রথম ছাত্র যুক্ত করুন</span>
+                    </button>
+                  )}
+                </div>
               ) : (
                 filteredSummaries.map((item) => {
                   const isSelected = selectedSummary?.student.id === item.student.id;
+                  const isEditing = editingStudentId === item.student.id;
+                  const isDeleting = confirmDeleteStudentId === item.student.id;
+
                   return (
-                    <button
+                    <div
                       key={item.student.id}
-                      type="button"
-                      onClick={() => setSelectedStudentId(item.student.id)}
-                      className={`w-full px-4 py-3.5 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                      className={`transition-colors ${
                         isSelected ? 'bg-[#F1F7F4]' : 'hover:bg-[#FAFBF9]'
                       }`}
                     >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-base text-[#11261E] truncate">
-                            {item.student.name}
-                          </span>
-                          <span className="text-xs text-[#556E63]">
-                            · পারা {toBnDigits(item.student.currentPara)}
-                          </span>
-                        </div>
-                        <p className="text-xs text-[#556E63] mt-0.5">
-                          {item.student.jamaat}
-                          {' · '}
-                          <span
-                            className={
-                              item.isWeak
-                                ? 'text-[#C62828] font-semibold'
-                                : item.gaveToday
-                                  ? 'text-[#15803D] font-medium'
-                                  : 'text-[#B88A2E] font-medium'
+                      <div className="px-4 py-3 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedStudentId(item.student.id);
+                            if (window.innerWidth < 1024) {
+                              window.setTimeout(() => {
+                                document
+                                  .getElementById('teacher-student-detail')
+                                  ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                              }, 40);
                             }
-                          >
-                            {item.isWeak
-                              ? 'দুর্বল (<৭০)'
-                              : item.gaveToday
-                                ? 'আজ সবক দিয়েছে'
-                                : 'আজ বাকি'}
-                          </span>
-                          {item.needsManzil && (
-                            <span className="text-[#7A5912]"> · মানযিল বাকি</span>
+                          }}
+                          className="min-w-0 flex-1 text-left cursor-pointer py-0.5"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-base text-[#11261E] truncate">
+                              {item.student.name}
+                            </span>
+                            <span className="text-xs text-[#556E63] shrink-0">
+                              · পারা {toBnDigits(item.student.currentPara)}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[#556E63] mt-0.5 truncate">
+                            {item.student.jamaat}
+                            {' · '}
+                            <span
+                              className={
+                                item.isWeak
+                                  ? 'text-[#C62828] font-semibold'
+                                  : item.gaveToday
+                                    ? 'text-[#15803D] font-medium'
+                                    : 'text-[#B88A2E] font-medium'
+                              }
+                            >
+                              {item.isWeak
+                                ? 'দুর্বল (<৭০)'
+                                : item.gaveToday
+                                  ? 'আজ সবক দিয়েছে'
+                                  : 'আজ বাকি'}
+                            </span>
+                            {item.needsManzil && (
+                              <span className="text-[#7A5912]"> · মানযিল বাকি</span>
+                            )}
+                          </p>
+                        </button>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {item.latestScore !== null ? (
+                            <span
+                              className={`text-sm sm:text-base font-bold tabular-nums mr-1 ${
+                                item.latestScore < 70
+                                  ? 'text-[#C62828]'
+                                  : item.latestScore >= 85
+                                    ? 'text-[#15803D]'
+                                    : 'text-[#B88A2E]'
+                              }`}
+                            >
+                              {toBnDigits(item.latestScore)}/১০০
+                            </span>
+                          ) : (
+                            <span className="text-xs text-[#7A8F86] mr-1">নতুন</span>
                           )}
-                        </p>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              isEditing
+                                ? setEditingStudentId(null)
+                                : handleStartEditStudent(item.student)
+                            }
+                            aria-label={`${item.student.name}-এর তথ্য সম্পাদনা`}
+                            title="তথ্য সম্পাদনা"
+                            className="w-9 h-9 rounded-lg text-[#476357] hover:text-[#0B3D2E] hover:bg-[#E4EFE9] flex items-center justify-center cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingStudentId(null);
+                              setConfirmDeleteStudentId(isDeleting ? null : item.student.id);
+                            }}
+                            aria-label={`${item.student.name}-কে মুছুন`}
+                            title="ছাত্র মুছুন"
+                            className="w-9 h-9 rounded-lg text-[#7A8F86] hover:text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+
+                          <ChevronRight className="w-4 h-4 text-[#7A8F86] hidden sm:block" />
+                        </div>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        {item.latestScore !== null ? (
-                          <span
-                            className={`text-base font-bold tabular-nums ${
-                              item.latestScore < 70
-                                ? 'text-[#C62828]'
-                                : item.latestScore >= 85
-                                  ? 'text-[#15803D]'
-                                  : 'text-[#B88A2E]'
-                            }`}
-                          >
-                            {toBnDigits(item.latestScore)}/১০০
+                      {/* Inline Delete Confirmation */}
+                      {isDeleting && (
+                        <div className="mx-4 mb-3 p-3 rounded-xl bg-[#FEF2F2] border border-[#FECACA] flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#991B1B]">
+                            &ldquo;{item.student.name}&rdquo; ও তার সব রেকর্ড মুছে ফেলবেন?
                           </span>
-                        ) : (
-                          <span className="text-xs text-[#7A8F86]">নতুন</span>
-                        )}
-                        <ChevronRight className="w-4 h-4 text-[#7A8F86]" />
-                      </div>
-                    </button>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmDeleteStudent(item.student.id)}
+                              className="min-h-[36px] px-3 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold cursor-pointer"
+                            >
+                              হ্যাঁ, মুছুন
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteStudentId(null)}
+                              className="min-h-[36px] px-3 rounded-lg border border-[#D4E2DB] bg-white text-[#17352A] text-xs font-semibold cursor-pointer"
+                            >
+                              না
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Inline Edit Student Form */}
+                      {isEditing && (
+                        <form
+                          onSubmit={(e) => handleSaveEditStudent(e, item.student)}
+                          className="mx-4 mb-3 p-3.5 rounded-xl bg-[#F7FAF8] border border-[#CAD9D1] space-y-2.5"
+                        >
+                          <p className="text-xs font-bold text-[#0B3D2E]">ছাত্রের তথ্য সম্পাদনা</p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <label className="block text-[11px] text-[#476357] mb-1">
+                                ছাত্রের নাম *
+                              </label>
+                              <input
+                                type="text"
+                                value={editName}
+                                onChange={(e) => setEditName(e.target.value)}
+                                className="w-full min-h-[40px] px-3 rounded-lg bg-white border border-[#CAD9D1] text-sm focus:outline-none focus:border-[#0B3D2E]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-[#476357] mb-1">
+                                শ্রেণি / জামাত *
+                              </label>
+                              <input
+                                type="text"
+                                value={editJamaat}
+                                onChange={(e) => setEditJamaat(e.target.value)}
+                                className="w-full min-h-[40px] px-3 rounded-lg bg-white border border-[#CAD9D1] text-sm focus:outline-none focus:border-[#0B3D2E]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-[#476357] mb-1">
+                                বর্তমান পারা
+                              </label>
+                              <select
+                                value={editPara}
+                                onChange={(e) => setEditPara(Number(e.target.value))}
+                                className="w-full min-h-[40px] px-3 rounded-lg bg-white border border-[#CAD9D1] text-sm focus:outline-none focus:border-[#0B3D2E]"
+                              >
+                                {ALL_JUZ.map((j) => (
+                                  <option key={j.juz} value={j.juz}>
+                                    পারা {toBnDigits(j.juz)}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-[#476357] mb-1">
+                                অভিভাবকের ফোন
+                              </label>
+                              <input
+                                type="tel"
+                                value={editPhone}
+                                onChange={(e) => setEditPhone(e.target.value)}
+                                placeholder="017XX-XXXXXX"
+                                className="w-full min-h-[40px] px-3 rounded-lg bg-white border border-[#CAD9D1] text-sm focus:outline-none focus:border-[#0B3D2E]"
+                              />
+                            </div>
+                          </div>
+
+                          {editError && (
+                            <p className="text-xs text-[#C62828] font-medium">{editError}</p>
+                          )}
+
+                          <div className="flex items-center gap-2 pt-0.5">
+                            <button
+                              type="submit"
+                              className="flex-1 min-h-[40px] rounded-lg bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs font-semibold cursor-pointer"
+                            >
+                              সংরক্ষণ করুন
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingStudentId(null);
+                                setEditError('');
+                              }}
+                              className="min-h-[40px] px-4 rounded-lg border border-[#CAD9D1] bg-white text-[#476357] text-xs font-semibold cursor-pointer"
+                            >
+                              বাতিল
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
                   );
                 })
               )}
             </div>
           </section>
 
-          {/* Madrasa & Teacher Settings Card */}
-          <section className="bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5 space-y-3.5">
+          {/* Madrasa & Teacher Settings + Backup & Clear Data Card */}
+          <section className="order-3 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5 space-y-3.5">
             <div className="flex items-center gap-2 text-[#0B3D2E]">
               <Settings className="w-4 h-4 text-[#B88A2E]" />
               <h3 className="text-sm font-bold">মাদ্রাসা ও উস্তাদ সেটিংস</h3>
@@ -572,12 +883,111 @@ export function TeacherView({
                   className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F7FAF8] border border-[#CAD9D1] text-sm focus:outline-none focus:border-[#0B3D2E]"
                 />
               </div>
+
+              <label className="flex items-center gap-2.5 pt-1 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={settings.includeAppSignature !== false}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      ...settings,
+                      includeAppSignature: e.target.checked,
+                    })
+                  }
+                  className="w-4 h-4 rounded border-[#CAD9D1] accent-[#0B3D2E] cursor-pointer"
+                />
+                <span className="text-xs text-[#476357]">রিপোর্টে অ্যাপের লিংক যুক্ত রাখুন</span>
+              </label>
+            </div>
+
+            {/* Backup & Restore + Clear Demo Data */}
+            <div className="pt-3.5 border-t border-[#E8F0EC] space-y-2.5">
+              <p className="text-xs font-bold text-[#0B3D2E]">তথ্য ব্যাকআপ ও রিসেট</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportBackup}
+                  className="min-h-[42px] px-3 py-2 rounded-xl border border-[#BFD0C7] bg-[#F4F8F5] hover:bg-[#E7F0EB] text-[#0B3D2E] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                  <span>ব্যাকআপ নিন (JSON)</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => restoreInputRef.current?.click()}
+                  className="min-h-[42px] px-3 py-2 rounded-xl border border-[#BFD0C7] bg-white hover:bg-[#F4F8F5] text-[#0B3D2E] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5 shrink-0" />
+                  <span>ব্যাকআপ রিস্টোর করুন</span>
+                </button>
+                <input
+                  ref={restoreInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleRestoreFileChange}
+                  className="hidden"
+                />
+              </div>
+
+              {!confirmClearAll ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearAll(true)}
+                  className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#991B1B] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  <span>ডেমো ডেটা মুছুন / নতুন করে শুরু করুন</span>
+                </button>
+              ) : (
+                <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#FECACA] space-y-2">
+                  <p className="text-xs font-semibold text-[#991B1B]">
+                    সব ছাত্র ও সবক রেকর্ড স্থায়ীভাবে মুছে নতুন করে শুরু করবেন?
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClearAllData();
+                        setSelectedStudentId('');
+                        setConfirmClearAll(false);
+                        setDataNotice({
+                          type: 'success',
+                          text: 'সব ছাত্র ও সবক রেকর্ড মুছে ফেলা হয়েছে। এখন নতুন করে শুরু করতে পারেন।',
+                        });
+                      }}
+                      className="flex-1 min-h-[38px] px-3 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      হ্যাঁ, সব মুছুন
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearAll(false)}
+                      className="min-h-[38px] px-3 rounded-lg border border-[#D4E2DB] bg-white text-[#17352A] text-xs font-semibold cursor-pointer"
+                    >
+                      বাতিল
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {dataNotice && (
+                <p
+                  className={`text-xs font-medium px-3 py-2 rounded-xl border ${
+                    dataNotice.type === 'success'
+                      ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#15803D]'
+                      : 'bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]'
+                  }`}
+                >
+                  {dataNotice.text}
+                </p>
+              )}
             </div>
           </section>
         </div>
 
         {/* Right Column: Selected Student Deep View */}
-        <div className="lg:col-span-7 space-y-4">
+        <div id="teacher-student-detail" className="order-2 lg:order-none lg:col-span-7 space-y-4 scroll-mt-16">
           {selectedSummary ? (
             <>
               {/* Student Profile + Completed Paras Counter */}
@@ -604,37 +1014,107 @@ export function TeacherView({
                   </div>
 
                   {/* Completed Paras Stepper */}
-                  <div className="flex items-center gap-2 bg-[#F7FAF8] border border-[#DDE7E2] rounded-xl px-3 py-2">
+                  <div className="flex items-center gap-2 bg-[#F7FAF8] border border-[#DDE7E2] rounded-xl px-3 py-2 w-full sm:w-auto justify-between sm:justify-start">
                     <span className="text-xs font-medium text-[#476357]">মোট সম্পন্ন পারা:</span>
-                    <button
-                      type="button"
-                      aria-label="সম্পন্ন পারা কমান"
-                      onClick={() =>
-                        onUpdateStudent({
-                          ...selectedSummary.student,
-                          completedParas: Math.max(0, selectedSummary.student.completedParas - 1),
-                        })
-                      }
-                      className="w-8 h-8 rounded-lg bg-white border border-[#CAD9D1] flex items-center justify-center text-[#0B3D2E] hover:bg-[#EDF4F0] cursor-pointer"
-                    >
-                      <Minus className="w-3.5 h-3.5" />
-                    </button>
-                    <span className="text-base font-bold text-[#0B3D2E] min-w-[44px] text-center tabular-nums">
-                      {toBnDigits(selectedSummary.student.completedParas)}/৩০
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="সম্পন্ন পারা বাড়ান"
-                      onClick={() =>
-                        onUpdateStudent({
-                          ...selectedSummary.student,
-                          completedParas: Math.min(30, selectedSummary.student.completedParas + 1),
-                        })
-                      }
-                      className="w-8 h-8 rounded-lg bg-white border border-[#CAD9D1] flex items-center justify-center text-[#0B3D2E] hover:bg-[#EDF4F0] cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        aria-label="সম্পন্ন পারা কমান"
+                        onClick={() =>
+                          onUpdateStudent({
+                            ...selectedSummary.student,
+                            completedParas: Math.max(0, selectedSummary.student.completedParas - 1),
+                          })
+                        }
+                        className="w-10 h-10 sm:w-9 sm:h-9 rounded-lg bg-white border border-[#CAD9D1] flex items-center justify-center text-[#0B3D2E] hover:bg-[#EDF4F0] cursor-pointer"
+                      >
+                        <Minus className="w-4 h-4" />
+                      </button>
+                      <span className="text-base font-bold text-[#0B3D2E] min-w-[44px] text-center tabular-nums">
+                        {toBnDigits(selectedSummary.student.completedParas)}/৩০
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="সম্পন্ন পারা বাড়ান"
+                        onClick={() =>
+                          onUpdateStudent({
+                            ...selectedSummary.student,
+                            completedParas: Math.min(30, selectedSummary.student.completedParas + 1),
+                          })
+                        }
+                        className="w-10 h-10 sm:w-9 sm:h-9 rounded-lg bg-white border border-[#CAD9D1] flex items-center justify-center text-[#0B3D2E] hover:bg-[#EDF4F0] cursor-pointer"
+                      >
+                        <Plus className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 30-Para Visual Hifz Progress Map */}
+                <div className="mt-5 pt-4 border-t border-[#EEF3F0]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                    <h3 className="text-xs sm:text-sm font-bold text-[#0B3D2E]">
+                      ৩০ পারা হিফজ মানচিত্র
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#4C665B]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded-xs bg-[#0B3D2E]" aria-hidden="true" />
+                        <span>সম্পন্ন ({toBnDigits(selectedSummary.student.completedParas)})</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className="w-2.5 h-2.5 rounded-xs bg-[#FCF6E6] border-2 border-[#C99A3B]"
+                          aria-hidden="true"
+                        />
+                        <span>বর্তমান ({toBnDigits(selectedSummary.student.currentPara)})</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className="w-2.5 h-2.5 rounded-xs bg-[#F7FAF8] border border-[#CAD9D1]"
+                          aria-hidden="true"
+                        />
+                        <span>বাকি</span>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div
+                    className="grid grid-cols-5 sm:grid-cols-6 md:grid-cols-10 gap-1.5"
+                    role="list"
+                    aria-label="৩০ পারা হিফজ অগ্রগতি মানচিত্র"
+                  >
+                    {ALL_JUZ.map((juzMeta) => {
+                      const para = juzMeta.juz;
+                      const isCompleted = para <= selectedSummary.student.completedParas;
+                      const isCurrent = para === selectedSummary.student.currentPara;
+                      const statusLabel =
+                        isCompleted && isCurrent
+                          ? 'সম্পন্ন ও বর্তমান'
+                          : isCompleted
+                            ? 'সম্পন্ন'
+                            : isCurrent
+                              ? 'বর্তমান'
+                              : 'বাকি';
+
+                      return (
+                        <div
+                          key={para}
+                          role="listitem"
+                          title={`পারা ${toBnDigits(para)} (${juzMeta.nameBn}) — ${statusLabel}`}
+                          className={`min-h-[36px] rounded-lg px-1 flex items-center justify-center text-xs font-semibold tabular-nums select-none transition-colors ${
+                            isCompleted && isCurrent
+                              ? 'bg-[#0B3D2E] text-white border-2 border-[#C99A3B] ring-2 ring-[#C99A3B]/25'
+                              : isCompleted
+                                ? 'bg-[#0B3D2E] text-white border border-[#0B3D2E]'
+                                : isCurrent
+                                  ? 'bg-[#FCF6E6] text-[#7A5912] border-2 border-[#C99A3B] font-bold'
+                                  : 'bg-[#F7FAF8] text-[#556E63] border border-[#DDE7E2]'
+                          }`}
+                        >
+                          {toBnDigits(para)}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -680,23 +1160,38 @@ export function TeacherView({
                   {reportText}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => handleCopyText(reportText, `report-${selectedSummary.student.id}`)}
-                  className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                >
-                  {copiedId === `report-${selectedSummary.student.id}` ? (
-                    <>
-                      <Check className="w-4 h-4 text-[#E8C56E]" />
-                      <span>হোয়াটসঅ্যাপের জন্য কপি হয়েছে!</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-4 h-4" />
-                      <span>হোয়াটসঅ্যাপের জন্য কপি করুন</span>
-                    </>
-                  )}
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => handleCopyText(reportText, `report-${selectedSummary.student.id}`)}
+                    className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    {copiedId === `report-${selectedSummary.student.id}` ? (
+                      <>
+                        <Check className="w-4 h-4 text-[#E8C56E]" />
+                        <span>কপি হয়েছে!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-4 h-4" />
+                        <span>কপি করুন</span>
+                      </>
+                    )}
+                  </button>
+
+                  <a
+                    href={buildWhatsAppShareUrl(
+                      reportText,
+                      selectedSummary.student.guardianPhone,
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    <span>হোয়াটসঅ্যাপে পাঠান</span>
+                  </a>
+                </div>
               </section>
 
               {/* Weak Ayahs List */}

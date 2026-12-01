@@ -169,7 +169,7 @@ export function getSurahMeta(id: number): SurahMeta {
 }
 
 export function getJuzMeta(juz: number): JuzMeta {
-  return ALL_JUZ.find((j) => j.juz === juz) ?? ALL_JUZ[29];
+  return ALL_JUZ.find((j) => j.juz === juz) ?? ALL_JUZ[0];
 }
 
 export function getSurahsInJuz(juz: number): SurahMeta[] {
@@ -187,3 +187,176 @@ export function getJuzForSurahAyah(surahId: number, ayahNum: number): number {
   }
   return 30;
 }
+
+export interface QuranProgressCompletion {
+  completedAyahs: number;
+  totalAyahs: number;
+  percent: number;
+}
+
+export function getJuzTotalAyahs(juz: number): number {
+  const meta = getJuzMeta(juz);
+  let total = 0;
+  for (let s = meta.startSurah; s <= meta.endSurah; s++) {
+    const surah = getSurahMeta(s);
+    const startAyah = s === meta.startSurah ? meta.startAyah : 1;
+    const endAyah = s === meta.endSurah ? meta.endAyah : surah.totalVerses;
+    total += Math.max(0, endAyah - startAyah + 1);
+  }
+  return total;
+}
+
+export function isSurahAyahRangeInJuz(
+  juz: number,
+  surahId: number,
+  ayahFrom: number,
+  ayahTo: number,
+): boolean {
+  const meta = getJuzMeta(juz);
+  const safeFrom = Math.min(ayahFrom, ayahTo);
+  const safeTo = Math.max(ayahFrom, ayahTo);
+  const startsBeforeOrAtJuzEnd =
+    surahId < meta.endSurah || (surahId === meta.endSurah && safeFrom <= meta.endAyah);
+  const endsAfterOrAtJuzStart =
+    surahId > meta.startSurah || (surahId === meta.startSurah && safeTo >= meta.startAyah);
+  return startsBeforeOrAtJuzEnd && endsAfterOrAtJuzStart;
+}
+
+export function getSurahCompletionFromSabak(
+  surahId: number,
+  ayahTo: number,
+): QuranProgressCompletion {
+  const surah = getSurahMeta(surahId);
+  const totalAyahs = surah.totalVerses;
+  const completedAyahs = Math.max(0, Math.min(totalAyahs, Math.floor(ayahTo)));
+  const percent = totalAyahs > 0 ? Math.min(100, Math.round((completedAyahs / totalAyahs) * 100)) : 0;
+  return { completedAyahs, totalAyahs, percent };
+}
+
+export function getJuzCompletionFromSabak(
+  juz: number,
+  surahId: number,
+  ayahTo: number,
+): QuranProgressCompletion {
+  const meta = getJuzMeta(juz);
+  const totalAyahs = getJuzTotalAyahs(juz);
+  if (totalAyahs <= 0) {
+    return { completedAyahs: 0, totalAyahs: 0, percent: 0 };
+  }
+
+  const safeAyahTo = Math.max(0, Math.floor(ayahTo));
+  const beforeJuzStart =
+    surahId < meta.startSurah || (surahId === meta.startSurah && safeAyahTo < meta.startAyah);
+  if (beforeJuzStart) {
+    return { completedAyahs: 0, totalAyahs, percent: 0 };
+  }
+
+  const atOrAfterJuzEnd =
+    surahId > meta.endSurah || (surahId === meta.endSurah && safeAyahTo >= meta.endAyah);
+  if (atOrAfterJuzEnd) {
+    return { completedAyahs: totalAyahs, totalAyahs, percent: 100 };
+  }
+
+  let completedAyahs = 0;
+  for (let s = meta.startSurah; s <= surahId; s++) {
+    const surah = getSurahMeta(s);
+    const startAyah = s === meta.startSurah ? meta.startAyah : 1;
+    const maxEndAyah = s === meta.endSurah ? meta.endAyah : surah.totalVerses;
+    const effectiveEnd = s === surahId ? Math.min(maxEndAyah, safeAyahTo) : maxEndAyah;
+    completedAyahs += Math.max(0, effectiveEnd - startAyah + 1);
+  }
+
+  const clampedCompleted = Math.min(totalAyahs, completedAyahs);
+  const percent = Math.min(100, Math.round((clampedCompleted / totalAyahs) * 100));
+  return { completedAyahs: clampedCompleted, totalAyahs, percent };
+}
+
+export const TOTAL_QURAN_AYAHS = ALL_SURAHS.reduce((sum, s) => sum + s.totalVerses, 0);
+
+export function getQuranCumulativeAyahIndex(surahId: number, ayah: number): number {
+  const safeSurah = Math.max(1, Math.min(114, Math.floor(surahId)));
+  const surahMeta = getSurahMeta(safeSurah);
+  const safeAyah = Math.max(0, Math.min(surahMeta.totalVerses, Math.floor(ayah)));
+  let total = 0;
+  for (const s of ALL_SURAHS) {
+    if (s.id < safeSurah) {
+      total += s.totalVerses;
+    } else if (s.id === safeSurah) {
+      total += safeAyah;
+      break;
+    }
+  }
+  return Math.max(0, Math.min(TOTAL_QURAN_AYAHS, total));
+}
+
+export function getFullQuranCompletion(
+  surahId: number,
+  ayah: number,
+  hasStarted: boolean,
+): QuranProgressCompletion {
+  if (!hasStarted || (surahId <= 1 && ayah <= 0)) {
+    return { completedAyahs: 0, totalAyahs: TOTAL_QURAN_AYAHS, percent: 0 };
+  }
+  const completedAyahs = getQuranCumulativeAyahIndex(surahId, ayah);
+  const percent =
+    TOTAL_QURAN_AYAHS > 0
+      ? Math.min(100, Math.round((completedAyahs / TOTAL_QURAN_AYAHS) * 100))
+      : 0;
+  return { completedAyahs, totalAyahs: TOTAL_QURAN_AYAHS, percent };
+}
+
+export function getNextKhatamRange(
+  lastSurahId: number,
+  lastAyah: number,
+  hasStarted: boolean,
+  batchSize = 5,
+): { para: number; surahId: number; ayahFrom: number; ayahTo: number } {
+  const safeBatch = Math.max(1, Math.min(20, Math.floor(batchSize)));
+  if (!hasStarted || (lastSurahId <= 1 && lastAyah <= 0)) {
+    const first = getSurahMeta(1);
+    return {
+      para: 1,
+      surahId: 1,
+      ayahFrom: 1,
+      ayahTo: Math.min(safeBatch, first.totalVerses),
+    };
+  }
+
+  const safeSurahId = Math.max(1, Math.min(114, Math.floor(lastSurahId)));
+  const currentSurah = getSurahMeta(safeSurahId);
+  const safeAyah = Math.max(0, Math.min(currentSurah.totalVerses, Math.floor(lastAyah)));
+
+  if (safeAyah < currentSurah.totalVerses) {
+    const ayahFrom = safeAyah + 1;
+    const ayahTo = Math.min(currentSurah.totalVerses, ayahFrom + safeBatch - 1);
+    return {
+      para: getJuzForSurahAyah(safeSurahId, ayahFrom),
+      surahId: safeSurahId,
+      ayahFrom,
+      ayahTo,
+    };
+  }
+
+  if (safeSurahId < 114) {
+    const nextSurah = getSurahMeta(safeSurahId + 1);
+    const ayahFrom = 1;
+    const ayahTo = Math.min(nextSurah.totalVerses, safeBatch);
+    return {
+      para: getJuzForSurahAyah(nextSurah.id, ayahFrom),
+      surahId: nextSurah.id,
+      ayahFrom,
+      ayahTo,
+    };
+  }
+
+  // Already reached end of Surah An-Nas (114:6): start fresh from Surah Fatiha
+  const first = getSurahMeta(1);
+  return {
+    para: 1,
+    surahId: 1,
+    ayahFrom: 1,
+    ayahTo: Math.min(safeBatch, first.totalVerses),
+  };
+}
+
+

@@ -1,4 +1,10 @@
-import type { MadrasaSettings, SabakRecord, SabakType, Student } from '../types/hifz';
+import type {
+  MadrasaSettings,
+  RecitationEvaluation,
+  SabakRecord,
+  SabakType,
+  Student,
+} from '../types/hifz';
 
 const BN_DIGITS = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
 const AR_DIGITS = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
@@ -101,6 +107,8 @@ export function calculateWeeklyActiveDays(records: SabakRecord[], studentId: str
   return studentDates.size;
 }
 
+const APP_REPORT_SIGNATURE = '\n— হিফজ এআই উস্তাদ · tech.deenora.app';
+
 export function buildDailyWhatsAppReport(
   student: Student,
   record: SabakRecord | undefined,
@@ -108,9 +116,10 @@ export function buildDailyWhatsAppReport(
 ): string {
   const madrasa = settings.madrasaName.trim() || 'হিফজ মাদ্রাসা';
   const teacher = settings.teacherName.trim() || 'উস্তাদ';
+  const signature = settings.includeAppSignature !== false ? APP_REPORT_SIGNATURE : '';
 
   if (!record) {
-    return `আসসালামু আলাইকুম, আপনার সন্তান ${student.name} আজ এখনো সবক জমা দেয়নি। বাসায় একটু তিলাওয়াতের তাগিদ দেওয়ার অনুরোধ রইল।\n— ${teacher}, ${madrasa}`;
+    return `আসসালামু আলাইকুম, আপনার সন্তান ${student.name} আজ এখনো সবক জমা দেয়নি। বাসায় একটু তিলাওয়াতের তাগিদ দেওয়ার অনুরোধ রইল।\n— ${teacher}, ${madrasa}${signature}`;
   }
 
   const sabakLabel = SABAK_TYPE_LABELS[record.sabakType].label;
@@ -126,7 +135,7 @@ export function buildDailyWhatsAppReport(
         ? 'পড়া মোটামুটি ভালো, আরও একটু অনুশীলন করলে সুন্দর হবে।'
         : 'এই অংশে কিছু ভুল হয়েছে, বাসায় আবার দোহরানো প্রয়োজন।';
 
-  return `আসসালামু আলাইকুম, আপনার সন্তান ${student.name} আজ ${record.surahNameBn} ${ayahRange} ${sabakLabel} দিয়েছে, নম্বর ${toBnDigits(record.score)}/১০০। ${remark}\n— ${teacher}, ${madrasa}`;
+  return `আসসালামু আলাইকুম, আপনার সন্তান ${student.name} আজ ${record.surahNameBn} ${ayahRange} ${sabakLabel} দিয়েছে, নম্বর ${toBnDigits(record.score)}/১০০। ${remark}\n— ${teacher}, ${madrasa}${signature}`;
 }
 
 export function buildWeeklyWhatsAppReport(
@@ -136,11 +145,12 @@ export function buildWeeklyWhatsAppReport(
 ): string {
   const madrasa = settings.madrasaName.trim() || 'হিফজ মাদ্রাসা';
   const teacher = settings.teacherName.trim() || 'উস্তাদ';
+  const signature = settings.includeAppSignature !== false ? APP_REPORT_SIGNATURE : '';
   const last7 = new Set(getLastNDaysKeys(7));
   const weekRecords = records.filter((r) => r.studentId === student.id && last7.has(r.date));
 
   if (weekRecords.length === 0) {
-    return `আসসালামু আলাইকুম, ${madrasa} থেকে সাপ্তাহিক রিপোর্ট:\nছাত্র: ${student.name} (${student.jamaat})\nগত ৭ দিনে কোনো সবক জমা পড়েনি। অনুগ্রহ করে নিয়মিত পড়ার খোঁজ নেবেন।\n— ${teacher}`;
+    return `আসসালামু আলাইকুম, ${madrasa} থেকে সাপ্তাহিক রিপোর্ট:\nছাত্র: ${student.name} (${student.jamaat})\nগত ৭ দিনে কোনো সবক জমা পড়েনি। অনুগ্রহ করে নিয়মিত পড়ার খোঁজ নেবেন।\n— ${teacher}${signature}`;
   }
 
   const avgScore = Math.round(
@@ -160,5 +170,58 @@ export function buildWeeklyWhatsAppReport(
     `• গড় নম্বর: ${toBnDigits(avgScore)}/১০০`,
     `• সর্বশেষ পড়া: ${latest.surahNameBn} ${latestRange} (${SABAK_TYPE_LABELS[latest.sabakType].label}, নম্বর ${toBnDigits(latest.score)}/১০০)`,
     `— ${teacher}, ${madrasa}`,
-  ].join('\n');
+  ].join('\n') + signature;
 }
+
+export function formatBangladeshWhatsAppPhone(phone?: string): string {
+  if (!phone) return '';
+  const digits = phone.replace(/[^\d]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('01')) {
+    return `88${digits}`;
+  }
+  if (digits.startsWith('1') && digits.length === 10) {
+    return `880${digits}`;
+  }
+  return digits;
+}
+
+export function buildWhatsAppShareUrl(message: string, phone?: string): string {
+  const formattedPhone = formatBangladeshWhatsAppPhone(phone);
+  const encoded = encodeURIComponent(message);
+  return formattedPhone
+    ? `https://wa.me/${formattedPhone}?text=${encoded}`
+    : `https://wa.me/?text=${encoded}`;
+}
+
+export function buildStudentRecitationWhatsAppReport(params: {
+  studentName?: string;
+  surahNameBn: string;
+  ayahFrom?: number;
+  ayahTo?: number;
+  sabakTypeLabel?: string;
+  evaluation: RecitationEvaluation;
+}): string {
+  const { studentName, surahNameBn, ayahFrom, ayahTo, sabakTypeLabel, evaluation } = params;
+  const ayahRange =
+    typeof ayahFrom === 'number' && typeof ayahTo === 'number'
+      ? ayahFrom === ayahTo
+        ? `${toBnDigits(ayahFrom)} নং আয়াত`
+        : `${toBnDigits(ayahFrom)}–${toBnDigits(ayahTo)} আয়াত`
+      : '';
+  const weakList =
+    evaluation.weakAyahNumbers.length > 0
+      ? evaluation.weakAyahNumbers.map((n) => `${toBnDigits(n)}`).join(', ') + ' নং আয়াত'
+      : 'নেই';
+
+  const lines = [
+    'আসসালামু আলাইকুম উস্তাদ,',
+    studentName ? `ছাত্র: ${studentName}` : '',
+    `তিলাওয়াত: ${surahNameBn}${ayahRange ? ` (${ayahRange})` : ''}${sabakTypeLabel ? ` · ${sabakTypeLabel}` : ''}`,
+    `নম্বর: ${toBnDigits(evaluation.score)}/১০০ (সঠিক ${toBnDigits(evaluation.correctWords)}/${toBnDigits(evaluation.totalWords)} শব্দ, ভুল ${toBnDigits(evaluation.mistakesCount)}টি)`,
+    `দুর্বল আয়াত: ${weakList}`,
+  ].filter(Boolean);
+
+  return lines.join('\n');
+}
+

@@ -1,6 +1,6 @@
 export type SabakType = 'sabak' | 'sabqi' | 'manzil';
 
-export type WordStatus = 'correct' | 'missed' | 'wrong' | 'repeated';
+export type WordStatus = 'correct' | 'missed' | 'wrong' | 'repeated' | 'harakat';
 
 export interface QuranAyah {
   number: number;
@@ -18,6 +18,9 @@ export interface EvaluatedWord {
   expected: string;
   spoken?: string;
   status: WordStatus;
+  harakatNoteBn?: string;
+  spokenAudioStartSec?: number;
+  spokenAudioEndSec?: number;
 }
 
 export interface EvaluatedAyah {
@@ -28,6 +31,7 @@ export interface EvaluatedAyah {
   missedCount: number;
   wrongCount: number;
   repeatedCount: number;
+  harakatCount: number;
   feedbackBn: string;
 }
 
@@ -35,6 +39,15 @@ export interface TajweedHint {
   rule: string;
   word: string;
   ayahNumber: number;
+  noteBn: string;
+}
+
+export interface MakhrajHint {
+  ayahNumber: number;
+  expectedWord: string;
+  spokenWord: string;
+  expectedLetter: string;
+  spokenLetter: string;
   noteBn: string;
 }
 
@@ -60,14 +73,18 @@ export interface RecitationEvaluation {
   missedWords: number;
   wrongWords: number;
   repeatedWords: number;
+  harakatWords: number;
   mistakesCount: number;
   transcribedArabic: string;
   ayahs: EvaluatedAyah[];
   tajweedHints: TajweedHint[];
+  makhrajHints?: MakhrajHint[];
   overallFeedbackBn: string;
-  source: 'gemini' | 'offline';
+  source: 'quran-ai' | 'offline' | 'gemini' | 'whisper-harakat';
   weakAyahNumbers: number[];
   acoustic?: AcousticAnalysis;
+  userAudioUrl?: string;
+  userAudioDurationSec?: number;
 }
 
 export interface Student {
@@ -100,4 +117,36 @@ export interface SabakRecord {
 export interface MadrasaSettings {
   madrasaName: string;
   teacherName: string;
+  includeAppSignature?: boolean;
 }
+
+export type KhatamGoalMode = 'daily' | 'weekly';
+
+export interface KhatamSessionLog {
+  id: string;
+  date: string; // YYYY-MM-DD local date
+  timestamp: string;
+  para: number;
+  surahId: number;
+  surahNameBn: string;
+  ayahFrom: number;
+  ayahTo: number;
+  ayahCount: number;
+  score?: number;
+  mistakesCount?: number;
+  source: 'recitation' | 'manual';
+}
+
+export interface PersonalKhatamState {
+  readerName: string;
+  currentSurahId: number;
+  currentAyah: number;
+  hasStarted: boolean;
+  goalMode: KhatamGoalMode;
+  dailyAyahGoal: number;
+  weeklyAyahGoal: number;
+  dailyLog: Record<string, number>;
+  history: KhatamSessionLog[];
+  updatedAt: string;
+}
+

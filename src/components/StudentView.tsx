@@ -3,23 +3,60 @@ import {
   AlertCircle,
   BookOpenCheck,
   Calendar,
+  CheckCircle2,
+  Cpu,
+  Download,
   Eye,
   EyeOff,
   Flame,
   Keyboard,
   Loader2,
   Mic,
+  Play,
   Square,
 } from 'lucide-react';
 import {
   ALL_JUZ,
   ALL_SURAHS,
+  getJuzCompletionFromSabak,
   getJuzForSurahAyah,
   getJuzMeta,
+  getJuzTotalAyahs,
+  getNextKhatamRange,
+  getSurahCompletionFromSabak,
   getSurahMeta,
+  isSurahAyahRangeInJuz,
 } from '../data/quranMeta';
 import { fetchVerifiedSurah } from '../services/quranService';
+import {
+  encodePcm16kToWavBlob,
+  registerRecordedPcm16k,
+  stopQuranAudio,
+  unregisterRecordedPcm16k,
+} from '../services/quranAudioService';
+import {
+  getQuranAiState,
+  getSavedEngineMode,
+  loadQuranAiModel,
+  saveEngineMode,
+  subscribeQuranAiStatus,
+  transcribeWithQuranAiWorker,
+  wasQuranAiPreviouslyCached,
+  type QuranAiModelStatus,
+  type QuranAiProgress,
+  type RecitationEngineMode,
+} from '../services/quranAiService';
+import {
+  buildNoiseFilterChain,
+  ENHANCED_MIC_CONSTRAINTS,
+  getWhisperState,
+  isLikelyLowMemoryDevice,
+  QuranWhisperLiveSession,
+} from '../services/quranWhisperService';
+import { decodeBlobTo16kMonoFloat32 } from '../utils/audioResample';
 import type {
+  KhatamGoalMode,
+  PersonalKhatamState,
   QuranAyah,
   QuranSurahData,
   RecitationEvaluation,
@@ -28,9 +65,11 @@ import type {
   Student,
 } from '../types/hifz';
 import {
+  alignSpokenWordsToPcmRanges,
   buildAcousticAnalysis,
   evaluateRecitationDeterministic,
   splitArabicWords,
+  type WordAudioRange,
 } from '../utils/arabicAlign';
 import {
   calculateStreak,
@@ -41,9 +80,42 @@ import {
   toArabicDigits,
   toBnDigits,
 } from '../utils/bangla';
+import { PersonalKhatamPanel } from './PersonalKhatamPanel';
 import { RecitationResultCard } from './RecitationResultCard';
+import { WeeklyProgressChart } from './WeeklyProgressChart';
 
 const BISMILLAH_UTHMANI = 'بِسۡمِ ٱللَّهِ ٱلرَّحۡمَٰنِ ٱلرَّحِيمِ';
+const SCRIPT_STYLE_STORAGE_KEY = 'hifz_ustad_script_style_v1';
+const FONT_STEP_STORAGE_KEY = 'hifz_ustad_font_step_v1';
+
+type QuranScriptStyle = 'uthmani' | 'nurani';
+
+const ARABIC_FONT_SIZE_CLASSES = [
+  'text-[22px] sm:text-[26px] leading-[2.25] sm:leading-[2.35]',
+  'text-[26px] sm:text-[32px] leading-[2.35] sm:leading-[2.45]',
+  'text-[30px] sm:text-[36px] leading-[2.4] sm:leading-[2.5]',
+  'text-[34px] sm:text-[42px] leading-[2.45] sm:leading-[2.55]',
+] as const;
+
+function loadSavedScriptStyle(): QuranScriptStyle {
+  try {
+    return localStorage.getItem(SCRIPT_STYLE_STORAGE_KEY) === 'nurani' ? 'nurani' : 'uthmani';
+  } catch {
+    return 'uthmani';
+  }
+}
+
+function loadSavedFontStep(): number {
+  try {
+    const parsed = Number(localStorage.getItem(FONT_STEP_STORAGE_KEY));
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed < ARABIC_FONT_SIZE_CLASSES.length) {
+      return parsed;
+    }
+    return 1;
+  } catch {
+    return 1;
+  }
+}
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -67,6 +139,9 @@ interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
   onaudiostart?: (() => void) | null;
+  onsoundstart?: (() => void) | null;
+  onspeechstart?: (() => void) | null;
+  onspeechend?: (() => void) | null;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
@@ -84,52 +159,80 @@ export interface PracticePreset {
 }
 
 interface StudentViewProps {
+  mode?: 'student' | 'khatam';
+  madrasaName?: string;
   students: Student[];
   activeStudentId: string;
   onSelectStudent: (id: string) => void;
+  onAddStudent: (student: Omit<Student, 'id' | 'createdAt'>) => void;
   records: SabakRecord[];
   onSaveRecord: (record: SabakRecord) => void;
   practicePreset: PracticePreset | null;
   onConsumePreset: () => void;
-}
-
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(blob);
-  });
+  khatamState?: PersonalKhatamState;
+  onLogKhatamSession?: (entry: {
+    para: number;
+    surahId: number;
+    surahNameBn: string;
+    ayahFrom: number;
+    ayahTo: number;
+    score?: number;
+    mistakesCount?: number;
+    source: 'recitation' | 'manual';
+  }) => void;
+  onUpdateKhatamGoal?: (
+    goalMode: KhatamGoalMode,
+    dailyGoal: number,
+    weeklyGoal: number,
+  ) => void;
+  onUpdateKhatamReaderName?: (name: string) => void;
+  onUpdateKhatamManualPosition?: (surahId: number, ayah: number) => void;
+  onResetKhatam?: () => void;
 }
 
 export function StudentView({
+  mode = 'student',
+  madrasaName,
   students,
   activeStudentId,
   onSelectStudent,
+  onAddStudent,
   records,
   onSaveRecord,
   practicePreset,
   onConsumePreset,
+  khatamState,
+  onLogKhatamSession,
+  onUpdateKhatamGoal,
+  onUpdateKhatamReaderName,
+  onUpdateKhatamManualPosition,
+  onResetKhatam,
 }: StudentViewProps) {
+  const isKhatamMode = mode === 'khatam' && Boolean(khatamState);
   const [sabakType, setSabakType] = useState<SabakType>('sabak');
-  const [selectedPara, setSelectedPara] = useState<number>(29);
-  const [selectedSurahId, setSelectedSurahId] = useState<number>(67); // সূরা মুলক
+  const [selectedPara, setSelectedPara] = useState<number>(1);
+  const [selectedSurahId, setSelectedSurahId] = useState<number>(1); // সূরা ফাতিহা
   const [ayahFrom, setAyahFrom] = useState<number>(1);
   const [ayahTo, setAyahTo] = useState<number>(5);
+  const [progressScope, setProgressScope] = useState<'surah' | 'juz'>('surah');
 
   const [surahData, setSurahData] = useState<QuranSurahData | null>(null);
   const [loadingSurah, setLoadingSurah] = useState<boolean>(true);
   const [surahError, setSurahError] = useState<boolean>(false);
   const [hideTextForHifz, setHideTextForHifz] = useState<boolean>(false);
+  const [scriptStyle, setScriptStyle] = useState<QuranScriptStyle>(() => loadSavedScriptStyle());
+  const [arabicFontStep, setArabicFontStep] = useState<number>(() => loadSavedFontStep());
+  const [playingMushafAyah, setPlayingMushafAyah] = useState<number | null>(null);
+  const [loadingMushafAyah, setLoadingMushafAyah] = useState<number | null>(null);
+  const [mushafAudioError, setMushafAudioError] = useState<string>('');
 
   // Recitation state
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [isEvaluating, setIsEvaluating] = useState<boolean>(false);
   const [recordingSeconds, setRecordingSeconds] = useState<number>(0);
+  const [liveCaptureMode, setLiveCaptureMode] = useState<'speech' | 'whisper' | 'recorder'>('speech');
+  const [liveConfirmedTranscript, setLiveConfirmedTranscript] = useState<string>('');
+  const [liveInterimTranscript, setLiveInterimTranscript] = useState<string>('');
   const [liveTranscript, setLiveTranscript] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [evaluation, setEvaluation] = useState<RecitationEvaluation | null>(null);
@@ -142,22 +245,53 @@ export function StudentView({
   const [voiceLevel, setVoiceLevel] = useState<number>(0);
   const [isWebAudioActive, setIsWebAudioActive] = useState<boolean>(false);
 
+  // Dual Engine Mode: দ্রুত মোড (Web Speech API, 0 MB) vs কুরআন AI (অফলাইন, Whisper ONNX)
+  const [engineMode, setEngineMode] = useState<RecitationEngineMode>(() => getSavedEngineMode());
+  const [quranAiStatus, setQuranAiStatus] = useState<QuranAiModelStatus>(
+    () => getQuranAiState().status,
+  );
+  const [quranAiProgress, setQuranAiProgress] = useState<QuranAiProgress>(
+    () => getQuranAiState().progress,
+  );
+  const [quranAiError, setQuranAiError] = useState<string>(() => getQuranAiState().error);
+  const [evaluatingStageBn, setEvaluatingStageBn] = useState<string>('');
+  const [liveChunkStats, setLiveChunkStats] = useState<{
+    completed: number;
+    pending: number;
+  }>({ completed: 0, pending: 0 });
+  const [quickStudentName, setQuickStudentName] = useState<string>('');
+  const lowMemoryDevice = useMemo(() => isLikelyLowMemoryDevice(), []);
+  const quranAiPreviouslyCached = useMemo(
+    () => wasQuranAiPreviouslyCached(),
+    [quranAiStatus],
+  );
+
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const passiveRecorderRef = useRef<MediaRecorder | null>(null);
+  const passiveChunksRef = useRef<Blob[]>([]);
+  const passiveStreamRef = useRef<MediaStream | null>(null);
+  const passiveRecorderActiveRef = useRef<boolean>(false);
+  const lastUserAudioUrlRef = useRef<string | null>(null);
+  const liveWhisperSessionRef = useRef<QuranWhisperLiveSession | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const companionStopFnRef = useRef<(() => void) | null>(null);
   const transcriptRef = useRef<string>('');
   const manualStopRef = useRef<boolean>(false);
   const timerRef = useRef<number | null>(null);
+  const speechRestartTimerRef = useRef<number | null>(null);
+  const speechNoResultTimerRef = useRef<number | null>(null);
+  const prewarmedAudioCtxRef = useRef<AudioContext | null>(null);
 
   // Speech diagnostics & fallback refs
   const speechErrorRef = useRef<string | null>(null);
   const hadSpeechResultRef = useRef<boolean>(false);
   const hadVoiceActivityRef = useRef<boolean>(false);
-  const restartSpeechRef = useRef<(() => void) | null>(null);
 
   // Web Audio API acoustic measurement refs
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const noiseFilterChainRef = useRef<{ output: AudioNode; disconnect: () => void } | null>(null);
   const audioSampleTimerRef = useRef<number | null>(null);
   const webAudioDelayTimerRef = useRef<number | null>(null);
   const webAudioStartingRef = useRef<boolean>(false);
@@ -169,6 +303,121 @@ export function StudentView({
   const gapDipMsRef = useRef<number>(0);
   const longestStretchMsRef = useRef<number>(0);
   const usedWebAudioRef = useRef<boolean>(false);
+  const liveCardRef = useRef<HTMLDivElement | null>(null);
+  const liveTranscriptBoxRef = useRef<HTMLDivElement | null>(null);
+  const mushafAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const stopMushafAudio = () => {
+    const audio = mushafAudioRef.current;
+    if (audio) {
+      audio.onplaying = null;
+      audio.onended = null;
+      audio.onerror = null;
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+      } catch {
+        // ignore
+      }
+      mushafAudioRef.current = null;
+    }
+    setPlayingMushafAyah(null);
+    setLoadingMushafAyah(null);
+  };
+
+  const handleToggleMushafAyahAudio = async (ayahNumber: number) => {
+    stopQuranAudio();
+
+    if (playingMushafAyah === ayahNumber || loadingMushafAyah === ayahNumber) {
+      stopMushafAudio();
+      return;
+    }
+
+    stopMushafAudio();
+    setMushafAudioError('');
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setMushafAudioError('ইন্টারনেট সংযোগ নেই। কারী তিলাওয়াত শুনতে ইন্টারনেট চালু করুন।');
+      return;
+    }
+
+    const paddedSurah = String(selectedSurahId).padStart(3, '0');
+    const paddedAyah = String(ayahNumber).padStart(3, '0');
+    const url = `https://everyayah.com/data/Husary_128kbps/${paddedSurah}${paddedAyah}.mp3`;
+
+    const audio = new Audio(url);
+    audio.preload = 'auto';
+    mushafAudioRef.current = audio;
+    setLoadingMushafAyah(ayahNumber);
+
+    audio.onplaying = () => {
+      if (mushafAudioRef.current !== audio) return;
+      setLoadingMushafAyah(null);
+      setPlayingMushafAyah(ayahNumber);
+    };
+
+    audio.onended = () => {
+      if (mushafAudioRef.current !== audio) return;
+      mushafAudioRef.current = null;
+      setLoadingMushafAyah(null);
+      setPlayingMushafAyah(null);
+    };
+
+    audio.onerror = () => {
+      if (mushafAudioRef.current !== audio) return;
+      mushafAudioRef.current = null;
+      setLoadingMushafAyah(null);
+      setPlayingMushafAyah(null);
+      setMushafAudioError('কারী অডিও লোড করা যায়নি। ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।');
+    };
+
+    try {
+      await audio.play();
+      if (mushafAudioRef.current === audio) {
+        setLoadingMushafAyah(null);
+        setPlayingMushafAyah(ayahNumber);
+      }
+    } catch {
+      if (mushafAudioRef.current === audio) {
+        mushafAudioRef.current = null;
+        setLoadingMushafAyah(null);
+        setPlayingMushafAyah(null);
+        setMushafAudioError('অডিও চালানো যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ দেখে আবার চাপুন।');
+      }
+    }
+  };
+
+  const handleScriptStyleChange = (nextStyle: QuranScriptStyle) => {
+    setScriptStyle(nextStyle);
+    try {
+      localStorage.setItem(SCRIPT_STYLE_STORAGE_KEY, nextStyle);
+    } catch {
+      // ignore storage failure
+    }
+  };
+
+  const handleFontStepChange = (delta: -1 | 1) => {
+    setArabicFontStep((prev) => {
+      const next = Math.max(0, Math.min(ARABIC_FONT_SIZE_CLASSES.length - 1, prev + delta));
+      try {
+        localStorage.setItem(FONT_STEP_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage failure
+      }
+      return next;
+    });
+  };
+
+  const applyEvaluation = (next: RecitationEvaluation | null) => {
+    const prevUrl = lastUserAudioUrlRef.current;
+    const nextUrl = next?.userAudioUrl ?? null;
+    if (prevUrl && prevUrl !== nextUrl) {
+      unregisterRecordedPcm16k(prevUrl);
+      URL.revokeObjectURL(prevUrl);
+    }
+    lastUserAudioUrlRef.current = nextUrl;
+    setEvaluation(next);
+  };
 
   const activeStudent = useMemo(
     () => students.find((s) => s.id === activeStudentId) ?? students[0],
@@ -176,6 +425,59 @@ export function StudentView({
   );
 
   const surahMeta = useMemo(() => getSurahMeta(selectedSurahId), [selectedSurahId]);
+
+  useEffect(() => {
+    return subscribeQuranAiStatus((status, progress, err) => {
+      setQuranAiStatus(status);
+      setQuranAiProgress(progress);
+      setQuranAiError(err ?? '');
+    });
+  }, []);
+
+  // Only warm from browser cache automatically when previously cached; never trigger 100MB network download unprompted
+  useEffect(() => {
+    if (
+      engineMode === 'quran-ai' &&
+      wasQuranAiPreviouslyCached() &&
+      getQuranAiState().status === 'idle'
+    ) {
+      void loadQuranAiModel().catch(() => {});
+    }
+  }, [engineMode]);
+
+  const handleSelectEngineMode = (nextMode: RecitationEngineMode) => {
+    if (isRecording || isEvaluating) return;
+    setEngineMode(nextMode);
+    saveEngineMode(nextMode);
+    setErrorMsg('');
+  };
+
+  const handleDownloadQuranAi = () => {
+    if (isRecording || isEvaluating) return;
+    setErrorMsg('');
+    void loadQuranAiModel().catch(() => {});
+  };
+
+  // When entering Personal Khatam mode, automatically position Mushaf at the next unread ayahs
+  const prevModeRef = useRef<'student' | 'khatam' | null>(null);
+  useEffect(() => {
+    if (mode === 'khatam' && prevModeRef.current !== 'khatam' && khatamState) {
+      const next = getNextKhatamRange(
+        khatamState.currentSurahId,
+        khatamState.currentAyah,
+        khatamState.hasStarted,
+        5,
+      );
+      setSelectedPara(next.para);
+      setSelectedSurahId(next.surahId);
+      setAyahFrom(next.ayahFrom);
+      setAyahTo(next.ayahTo);
+      applyEvaluation(null);
+      setSubmitted(false);
+      setErrorMsg('');
+    }
+    prevModeRef.current = mode;
+  }, [mode, khatamState]);
 
   // Apply practice preset triggered from Teacher Mode weak ayahs list
   useEffect(() => {
@@ -186,7 +488,7 @@ export function StudentView({
     setAyahTo(practicePreset.ayahTo);
     setSelectedPara(getJuzForSurahAyah(practicePreset.surahId, practicePreset.ayahFrom));
     if (practicePreset.sabakType) setSabakType(practicePreset.sabakType);
-    setEvaluation(null);
+    applyEvaluation(null);
     setSubmitted(false);
     setErrorMsg('');
     onConsumePreset();
@@ -194,6 +496,8 @@ export function StudentView({
 
   // Load verified Uthmani text whenever selected Surah changes
   useEffect(() => {
+    stopMushafAudio();
+    setMushafAudioError('');
     let cancelled = false;
     setLoadingSurah(true);
     setSurahError(false);
@@ -212,6 +516,7 @@ export function StudentView({
 
     return () => {
       cancelled = true;
+      stopMushafAudio();
     };
   }, [selectedSurahId]);
 
@@ -224,6 +529,10 @@ export function StudentView({
     if (audioSampleTimerRef.current) {
       window.clearInterval(audioSampleTimerRef.current);
       audioSampleTimerRef.current = null;
+    }
+    if (noiseFilterChainRef.current) {
+      noiseFilterChainRef.current.disconnect();
+      noiseFilterChainRef.current = null;
     }
     if (acousticStreamRef.current) {
       acousticStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -253,11 +562,7 @@ export function StudentView({
         if (!navigator.mediaDevices?.getUserMedia) return;
         webAudioStartingRef.current = true;
         stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
+          audio: ENHANCED_MIC_CONSTRAINTS,
         });
         webAudioStartingRef.current = false;
 
@@ -273,16 +578,18 @@ export function StudentView({
         await ctx.resume().catch(() => {});
       }
       const source = ctx.createMediaStreamSource(stream);
+      const filterChain = buildNoiseFilterChain(ctx, source);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 512;
-      source.connect(analyser);
+      filterChain.output.connect(analyser);
+      noiseFilterChainRef.current = filterChain;
       audioCtxRef.current = ctx;
       usedWebAudioRef.current = true;
       setIsWebAudioActive(true);
 
       const data = new Uint8Array(analyser.fftSize);
       const SAMPLE_MS = 50;
-      const VOICE_RMS_THRESHOLD = 0.018;
+      let ambientFloor = 0.012;
 
       audioSampleTimerRef.current = window.setInterval(() => {
         analyser.getByteTimeDomainData(data);
@@ -292,35 +599,25 @@ export function StudentView({
           sumSq += centered * centered;
         }
         const rms = Math.sqrt(sumSq / data.length);
-        const pct = Math.min(100, Math.round(rms * 420));
+
+        // Adaptive noise floor ignores constant fan/AC background hum
+        if (rms < ambientFloor * 1.85) {
+          ambientFloor = ambientFloor * 0.92 + rms * 0.08;
+        } else {
+          ambientFloor = ambientFloor * 0.995 + rms * 0.005;
+        }
+        const dynamicThreshold = Math.max(0.018, ambientFloor * 2.15);
+        const netVoice = Math.max(0, rms - ambientFloor * 0.85);
+        const pct = Math.min(100, Math.round(netVoice * 460));
         setVoiceLevel(pct);
 
-        if (rms >= VOICE_RMS_THRESHOLD) {
+        if (rms >= dynamicThreshold) {
           hadVoiceActivityRef.current = true;
           activeVoiceMsRef.current += SAMPLE_MS;
           currentStretchMsRef.current += SAMPLE_MS;
           gapDipMsRef.current = 0;
           if (currentStretchMsRef.current > longestStretchMsRef.current) {
             longestStretchMsRef.current = currentStretchMsRef.current;
-          }
-
-          // If mic hears clear speech for >=1.2s alongside SpeechRecognition yet 0 words arrived,
-          // release concurrent getUserMedia so SpeechRecognition gets exclusive OS mic access.
-          if (
-            !existingStream &&
-            !hadSpeechResultRef.current &&
-            activeVoiceMsRef.current >= 1200 &&
-            recognitionRef.current &&
-            !manualStopRef.current
-          ) {
-            disableConcurrentAudioRef.current = true;
-            usedWebAudioRef.current = false;
-            stopWebAudioMonitor();
-            try {
-              recognitionRef.current.stop();
-            } catch {
-              restartSpeechRef.current?.();
-            }
           }
         } else {
           // Allow <= 100ms micro-dip so continuous Madd isn't split by consonant transition
@@ -336,11 +633,39 @@ export function StudentView({
     }
   };
 
+  // Auto-scroll live Arabic transcript box so latest spoken words stay in view
+  useEffect(() => {
+    if (liveTranscriptBoxRef.current) {
+      liveTranscriptBoxRef.current.scrollTop = liveTranscriptBoxRef.current.scrollHeight;
+    }
+  }, [liveTranscript, liveInterimTranscript]);
+
+  // Bring live typing card into view immediately when recording begins on mobile screens
+  useEffect(() => {
+    if (isRecording && liveCardRef.current) {
+      liveCardRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [isRecording]);
+
   // Cleanup audio stream on unmount
   useEffect(() => {
     return () => {
       if (timerRef.current) window.clearInterval(timerRef.current);
+      if (speechRestartTimerRef.current) window.clearTimeout(speechRestartTimerRef.current);
+      if (speechNoResultTimerRef.current) window.clearTimeout(speechNoResultTimerRef.current);
+      if (prewarmedAudioCtxRef.current) {
+        prewarmedAudioCtxRef.current.close().catch(() => {});
+        prewarmedAudioCtxRef.current = null;
+      }
       stopWebAudioMonitor();
+      stopQuranAudio();
+      stopMushafAudio();
+      companionStopFnRef.current?.();
+      companionStopFnRef.current = null;
+      if (liveWhisperSessionRef.current) {
+        liveWhisperSessionRef.current.cancel();
+        liveWhisperSessionRef.current = null;
+      }
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -348,8 +673,23 @@ export function StudentView({
           // ignore
         }
       }
+      if (passiveRecorderRef.current && passiveRecorderRef.current.state !== 'inactive') {
+        try {
+          passiveRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (passiveStreamRef.current) {
+        passiveStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      if (lastUserAudioUrlRef.current) {
+        unregisterRecordedPcm16k(lastUserAudioUrlRef.current);
+        URL.revokeObjectURL(lastUserAudioUrlRef.current);
+        lastUserAudioUrlRef.current = null;
       }
     };
   }, []);
@@ -362,6 +702,8 @@ export function StudentView({
   }, [surahData, ayahFrom, ayahTo, surahMeta.totalVerses]);
 
   const handleParaChange = (paraNum: number) => {
+    stopMushafAudio();
+    setMushafAudioError('');
     setSelectedPara(paraNum);
     const juz = getJuzMeta(paraNum);
     setSelectedSurahId(juz.startSurah);
@@ -370,34 +712,166 @@ export function StudentView({
     const endAyah = Math.min(startAyah + 4, firstSurah.totalVerses);
     setAyahFrom(startAyah);
     setAyahTo(endAyah);
-    setEvaluation(null);
+    applyEvaluation(null);
     setSubmitted(false);
   };
 
   const handleSurahChange = (surahId: number) => {
+    stopMushafAudio();
+    setMushafAudioError('');
     setSelectedSurahId(surahId);
     const meta = getSurahMeta(surahId);
     setAyahFrom(1);
     setAyahTo(Math.min(5, meta.totalVerses));
     setSelectedPara(getJuzForSurahAyah(surahId, 1));
-    setEvaluation(null);
+    applyEvaluation(null);
     setSubmitted(false);
   };
 
   const handleAyahFromChange = (val: number) => {
+    stopMushafAudio();
+    setMushafAudioError('');
     const nextFrom = Math.max(1, Math.min(val, surahMeta.totalVerses));
     setAyahFrom(nextFrom);
     if (ayahTo < nextFrom) setAyahTo(nextFrom);
     setSelectedPara(getJuzForSurahAyah(selectedSurahId, nextFrom));
-    setEvaluation(null);
+    applyEvaluation(null);
     setSubmitted(false);
   };
 
   const handleAyahToChange = (val: number) => {
+    stopMushafAudio();
+    setMushafAudioError('');
     const nextTo = Math.max(ayahFrom, Math.min(val, surahMeta.totalVerses));
     setAyahTo(nextTo);
-    setEvaluation(null);
+    applyEvaluation(null);
     setSubmitted(false);
+  };
+
+  const buildAudioPayloadForTranscript = async (
+    audioBlob: Blob | null,
+    transcriptText: string,
+  ): Promise<{
+    userAudioUrl?: string;
+    userAudioDurationSec?: number;
+    spokenWordRanges?: WordAudioRange[];
+  }> => {
+    if (!audioBlob || audioBlob.size <= 400) return {};
+    try {
+      const fullPcm16k = await decodeBlobTo16kMonoFloat32(audioBlob);
+      if (fullPcm16k.length >= 1600) {
+        const spokenWordRanges = alignSpokenWordsToPcmRanges(
+          fullPcm16k,
+          splitArabicWords(transcriptText),
+        );
+        const wavBlob = encodePcm16kToWavBlob(fullPcm16k);
+        const audioUrl = URL.createObjectURL(wavBlob);
+        registerRecordedPcm16k(audioUrl, fullPcm16k);
+        return {
+          userAudioUrl: audioUrl,
+          userAudioDurationSec: Number((fullPcm16k.length / 16000).toFixed(1)),
+          spokenWordRanges,
+        };
+      }
+    } catch {
+      // Fallback cleanly to direct blob URL playback if Web Audio decode isn't supported
+    }
+    return {
+      userAudioUrl: URL.createObjectURL(audioBlob),
+    };
+  };
+
+  const startPassiveDesktopRecorder = async () => {
+    if (
+      passiveRecorderActiveRef.current ||
+      disableConcurrentAudioRef.current ||
+      manualStopRef.current ||
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      return;
+    }
+    const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+    if (isMobile) return;
+
+    passiveRecorderActiveRef.current = true;
+    passiveChunksRef.current = [];
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: ENHANCED_MIC_CONSTRAINTS,
+      });
+      if (manualStopRef.current || disableConcurrentAudioRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        passiveRecorderActiveRef.current = false;
+        return;
+      }
+      passiveStreamRef.current = stream;
+      const preferredMime =
+        MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/webm')
+            ? 'audio/webm'
+            : MediaRecorder.isTypeSupported('audio/mp4')
+              ? 'audio/mp4'
+              : '';
+      const recorder = new MediaRecorder(
+        stream,
+        preferredMime ? { mimeType: preferredMime, audioBitsPerSecond: 32000 } : undefined,
+      );
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          passiveChunksRef.current.push(ev.data);
+        }
+      };
+      recorder.start(250);
+      passiveRecorderRef.current = recorder;
+    } catch {
+      passiveRecorderActiveRef.current = false;
+    }
+  };
+
+  const stopPassiveDesktopRecorder = (): Promise<Blob | null> => {
+    const rec = passiveRecorderRef.current;
+    const stream = passiveStreamRef.current;
+    passiveRecorderRef.current = null;
+    passiveStreamRef.current = null;
+    passiveRecorderActiveRef.current = false;
+
+    const cleanupStream = () => {
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+    };
+
+    if (!rec || rec.state === 'inactive') {
+      cleanupStream();
+      return Promise.resolve(null);
+    }
+
+    return new Promise<Blob | null>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        cleanupStream();
+        const mime = rec.mimeType || 'audio/webm';
+        const blob =
+          passiveChunksRef.current.length > 0
+            ? new Blob(passiveChunksRef.current, { type: mime })
+            : null;
+        passiveChunksRef.current = [];
+        resolve(blob);
+      };
+      const timer = window.setTimeout(done, 350);
+      rec.onstop = done;
+      try {
+        rec.stop();
+      } catch {
+        done();
+      }
+    });
   };
 
   const runEvaluation = async (audioBlob: Blob | null, browserTranscript: string) => {
@@ -408,6 +882,7 @@ export function StudentView({
 
     setIsEvaluating(true);
     setErrorMsg('');
+    setEvaluatingStageBn('তিলাওয়াত যাচাই করা হচ্ছে...');
 
     try {
       const cleanTranscript = browserTranscript.trim();
@@ -416,13 +891,99 @@ export function StudentView({
           ? Math.max(1, (Date.now() - recordingStartMsRef.current) / 1000)
           : Math.max(1, recordingSeconds);
 
-      // Primary 100% free, unlimited, API-key-free evaluation whenever SpeechRecognition or text captured Arabic words
+      const allowLeadingBismillah =
+        ayahFrom === 1 && selectedSurahId !== 1 && selectedSurahId !== 9;
+
+      // Path A: কুরআন AI (অফলাইন) — Mustanad/whisper-base-ar-quran-onnx via quranAsrWorker + audioResample
+      if (engineMode === 'quran-ai' && audioBlob && audioBlob.size > 400 && !cleanTranscript) {
+        try {
+          setEvaluatingStageBn('অডিও রূপান্তর হচ্ছে (১৬ kHz)...');
+          const pcm16k = await decodeBlobTo16kMonoFloat32(audioBlob);
+          if (pcm16k.length < 1600) {
+            setErrorMsg(
+              'কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন অথবা দ্রুত মোড ব্যবহার করুন।',
+            );
+            setIsEvaluating(false);
+            return;
+          }
+
+          setEvaluatingStageBn(
+            getQuranAiState().status !== 'ready'
+              ? 'কুরআন AI (অফলাইন) লোড ও যাচাই হচ্ছে...'
+              : 'কুরআন AI (অফলাইন) তিলাওয়াত যাচাই করছে...',
+          );
+          const quranAiArabic = (await transcribeWithQuranAiWorker(pcm16k)).trim();
+          if (!quranAiArabic) {
+            setErrorMsg(
+              'কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন অথবা দ্রুত মোড ব্যবহার করুন।',
+            );
+            setIsEvaluating(false);
+            return;
+          }
+
+          const spokenWordRanges = alignSpokenWordsToPcmRanges(
+            pcm16k,
+            splitArabicWords(quranAiArabic),
+          );
+          const wavBlob = encodePcm16kToWavBlob(pcm16k);
+          const audioUrl = URL.createObjectURL(wavBlob);
+          registerRecordedPcm16k(audioUrl, pcm16k);
+
+          const result = evaluateRecitationDeterministic(
+            displayedAyahs,
+            quranAiArabic,
+            'quran-ai',
+            {
+              checkHarakat: true,
+              spokenWordRanges,
+              allowLeadingBismillah,
+            },
+          );
+          result.userAudioUrl = audioUrl;
+          result.userAudioDurationSec = Number((pcm16k.length / 16000).toFixed(1));
+          if (recordingStartMsRef.current > 0) {
+            result.acoustic = buildAcousticAnalysis({
+              durationSeconds: durationSec,
+              activeVoiceSeconds: activeVoiceMsRef.current / 1000,
+              longestStretchSeconds: longestStretchMsRef.current / 1000,
+              usedWebAudio: usedWebAudioRef.current,
+              spokenWordCount: splitArabicWords(quranAiArabic).length,
+              targetAyahs: displayedAyahs,
+            });
+          }
+          applyEvaluation(result);
+          setSubmitted(false);
+          setIsEvaluating(false);
+          return;
+        } catch (err) {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'অফলাইন কুরআন AI বিশ্লেষণে সমস্যা হয়েছে। প্রয়োজনে দ্রুত মোডে ফিরে যান।';
+          setErrorMsg(msg);
+          setIsEvaluating(false);
+          return;
+        }
+      }
+
+      // Path B: দ্রুত মোড (Browser Web Speech API ar-SA) or manual Arabic text
       if (cleanTranscript.length > 0) {
+        const hasInputHarakat = /[\u064B-\u0650]/.test(cleanTranscript);
+        const audioPayload = await buildAudioPayloadForTranscript(audioBlob, cleanTranscript);
         const result = evaluateRecitationDeterministic(
           displayedAyahs,
           cleanTranscript,
-          'offline',
+          engineMode === 'quran-ai' ? 'quran-ai' : 'offline',
+          {
+            checkHarakat: engineMode === 'quran-ai' || hasInputHarakat,
+            spokenWordRanges: audioPayload.spokenWordRanges,
+            allowLeadingBismillah,
+          },
         );
+        if (audioPayload.userAudioUrl) {
+          result.userAudioUrl = audioPayload.userAudioUrl;
+          result.userAudioDurationSec = audioPayload.userAudioDurationSec;
+        }
         if (recordingStartMsRef.current > 0) {
           result.acoustic = buildAcousticAnalysis({
             durationSeconds: durationSec,
@@ -433,111 +994,45 @@ export function StudentView({
             targetAyahs: displayedAyahs,
           });
         }
-        setEvaluation(result);
+        applyEvaluation(result);
         setSubmitted(false);
         setIsEvaluating(false);
         return;
       }
 
-      // Secondary fallback ONLY for browsers without Web Speech API (e.g. Firefox) when audio blob exists
-      let audioBase64: string | undefined;
-      let mimeType: string | undefined;
-      if (audioBlob && audioBlob.size > 400) {
-        audioBase64 = await blobToBase64(audioBlob);
-        mimeType = audioBlob.type || 'audio/webm';
+      // Pure client-side fallback when SpeechRecognition produced no Arabic transcript (e.g., Firefox, restricted WebView, or network block)
+      const win = window as unknown as {
+        SpeechRecognition?: unknown;
+        webkitSpeechRecognition?: unknown;
+      };
+      const hasSpeechApi = Boolean(win.SpeechRecognition || win.webkitSpeechRecognition);
+      const errCode = speechErrorRef.current;
+
+      if (!hasSpeechApi) {
+        setErrorMsg(
+          'এই ব্রাউজারে সরাসরি আরবি ভয়েস শনাক্তকরণ সমর্থিত নয়। অনুগ্রহ করে Android বা Desktop-এ Google Chrome ব্যবহার করুন, অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
+        );
+      } else if (errCode === 'network') {
+        setErrorMsg(
+          'ইন্টারনেট সংযোগ বা ব্রাউজারের স্পিচ সার্ভিসে সমস্যা হয়েছে। Android বা Desktop-এ Google Chrome ব্যবহার করুন অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
+        );
+      } else if (errCode === 'audio-capture' || errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+        setErrorMsg(
+          'মাইক্রোফোন চালু করতে সমস্যা হয়েছে। অন্য অ্যাপ মাইক ব্যবহার করছে কিনা দেখুন ও Google Chrome-এ মাইকের অনুমতি দিন, অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
+        );
+      } else if (hadVoiceActivityRef.current || activeVoiceMsRef.current >= 400) {
+        setErrorMsg(
+          'মাইকে আপনার কণ্ঠ শোনা গেছে, কিন্তু এই ব্রাউজারে আরবি স্পিচ শনাক্তকরণ কাজ করেনি। সরাসরি Android বা Desktop-এ Google Chrome ব্যবহার করুন অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
+        );
+      } else {
+        setErrorMsg(
+          'কোনো আরবি তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে Google Chrome দিয়ে আবার পড়ুন অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
+        );
       }
-
-      if (!audioBase64) {
-        const errCode = speechErrorRef.current;
-        if (errCode === 'network') {
-          setErrorMsg(
-            'ব্রাউজার থেকে আরবি স্পিচ সার্ভারে সংযোগ করা যায়নি (নেটওয়ার্ক/ব্রাউজার সীমাবদ্ধতা)। সরাসরি Google Chrome ব্রাউজারে খুলুন অথবা নিচে আরবি লিখে যাচাই করুন।',
-          );
-          setShowManualInput(true);
-        } else if (errCode === 'audio-capture' || errCode === 'not-allowed' || errCode === 'service-not-allowed') {
-          setErrorMsg(
-            'মাইক্রোফোন চালু করতে সমস্যা হয়েছে। অন্য অ্যাপ মাইক ব্যবহার করছে কিনা দেখুন ও ব্রাউজারে মাইকের অনুমতি দিন, অথবা নিচে আরবি লিখে যাচাই করুন।',
-          );
-          setShowManualInput(true);
-        } else if (hadVoiceActivityRef.current || activeVoiceMsRef.current >= 400) {
-          setErrorMsg(
-            'মাইকে আপনার কণ্ঠ শোনা গেছে, কিন্তু এই ব্রাউজারের আরবি স্পিচ শনাক্তকরণ কাজ করেনি। সরাসরি Google Chrome অ্যাপ ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
-          );
-          setShowManualInput(true);
-        } else {
-          setErrorMsg(
-            'কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন অথবা নিচে আরবি লিখে যাচাই করুন।',
-          );
-        }
-        setIsEvaluating(false);
-        return;
-      }
-
-      if (navigator.onLine) {
-        const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), 25000);
-        try {
-          const resp = await fetch('/api/recite/evaluate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({
-              audioBase64,
-              mimeType,
-              browserTranscript: cleanTranscript,
-              targetAyahs: displayedAyahs,
-              surahNameBn: surahMeta.nameBn,
-            }),
-          });
-          window.clearTimeout(timeoutId);
-
-          const contentType = resp.headers.get('content-type') || '';
-          const isJson = contentType.includes('application/json');
-
-          if (resp.ok && isJson) {
-            const data = (await resp.json()) as RecitationEvaluation;
-            if (recordingStartMsRef.current > 0 && data.transcribedArabic) {
-              data.acoustic = buildAcousticAnalysis({
-                durationSeconds: durationSec,
-                activeVoiceSeconds: activeVoiceMsRef.current / 1000,
-                longestStretchSeconds: longestStretchMsRef.current / 1000,
-                usedWebAudio: usedWebAudioRef.current,
-                spokenWordCount: splitArabicWords(data.transcribedArabic).length,
-                targetAyahs: displayedAyahs,
-              });
-            }
-            setEvaluation(data);
-            setSubmitted(false);
-            setIsEvaluating(false);
-            return;
-          }
-
-          const errData = isJson
-            ? ((await resp.json().catch(() => ({}))) as { error?: string })
-            : {};
-          setErrorMsg(
-            errData.error ||
-              'এই ব্রাউজারে সরাসরি ভয়েস শনাক্ত হয়নি। অনুগ্রহ করে Chrome ব্রাউজার ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
-          );
-          setShowManualInput(true);
-          setIsEvaluating(false);
-          return;
-        } catch {
-          window.clearTimeout(timeoutId);
-          setErrorMsg(
-            'সরাসরি ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে Chrome/Android ব্রাউজারে চেষ্টা করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
-          );
-          setShowManualInput(true);
-          setIsEvaluating(false);
-          return;
-        }
-      }
-
-      setErrorMsg(
-        'কোনো আরবি শব্দ শনাক্ত হয়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন।',
-      );
+      setShowManualInput(true);
     } catch {
-      setErrorMsg('অডিও প্রক্রিয়া করতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।');
+      setErrorMsg('তিলাওয়াত প্রক্রিয়া করতে সমস্যা হয়েছে। অনুগ্রহ করে Google Chrome-এ আবার চেষ্টা করুন অথবা নিচে আরবি লিখে যাচাই করুন।');
+      setShowManualInput(true);
     } finally {
       setIsEvaluating(false);
     }
@@ -557,11 +1052,7 @@ export function StudentView({
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
+        audio: ENHANCED_MIC_CONSTRAINTS,
       });
       if (manualStopRef.current) {
         stream.getTracks().forEach((t) => t.stop());
@@ -590,6 +1081,7 @@ export function StudentView({
       };
       recorder.start(250);
       mediaRecorderRef.current = recorder;
+      setLiveCaptureMode('recorder');
       void startWebAudioMonitor(stream);
       setIsRecording(true);
       if (!timerRef.current) {
@@ -603,11 +1095,207 @@ export function StudentView({
     }
   };
 
+  const startWhisperLiveCapture = async (
+    precreatedCtx?: AudioContext | null,
+  ): Promise<boolean> => {
+    if (!navigator.mediaDevices?.getUserMedia) return false;
+    const isMobileDevice = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: ENHANCED_MIC_CONSTRAINTS,
+      });
+      if (manualStopRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        precreatedCtx?.close().catch(() => {});
+        return false;
+      }
+      mediaStreamRef.current = stream;
+
+      let whisperConfirmed = '';
+      let whisperInterim = '';
+      let speechWords: string[] = [];
+      let confirmedSpeechWordOffset = 0;
+      const flushSpeechOffsets: number[] = [];
+
+      const renderLiveHybridText = () => {
+        if (manualStopRef.current) return;
+        const speechTail = speechWords.slice(confirmedSpeechWordOffset).join(' ').trim();
+        const interimToShow = speechTail || whisperInterim;
+        const combined = [whisperConfirmed, interimToShow].filter(Boolean).join(' ');
+        if (combined || !transcriptRef.current) {
+          transcriptRef.current = combined;
+          setLiveConfirmedTranscript(whisperConfirmed);
+          setLiveInterimTranscript(interimToShow);
+          setLiveTranscript(combined);
+        }
+      };
+
+      // Companion SpeechRecognition provides instant (~150ms) word-by-word typing on desktop
+      // while Whisper processes Harakat accurately in the background.
+      // Skipped on mobile because Android/iOS OS only allow one active mic stream at a time.
+      let companionStopped = isMobileDevice;
+      let companionRec: SpeechRecognitionLike | null = null;
+      let companionAccumulated = '';
+
+      const stopCompanionRec = () => {
+        if (companionStopped) return;
+        companionStopped = true;
+        if (companionRec) {
+          try {
+            companionRec.abort?.();
+          } catch {
+            // ignore
+          }
+          companionRec = null;
+        }
+      };
+      companionStopFnRef.current = stopCompanionRec;
+
+      const audioTrack = stream.getAudioTracks()[0];
+      if (audioTrack) {
+        audioTrack.onmute = () => {
+          stopCompanionRec();
+        };
+      }
+
+      const session = new QuranWhisperLiveSession(
+        (progress) => {
+          setLiveChunkStats({
+            completed: progress.completedChunks,
+            pending: progress.pendingChunks,
+          });
+          const totalEnqueued = progress.completedChunks + progress.pendingChunks;
+          while (flushSpeechOffsets.length < totalEnqueued) {
+            flushSpeechOffsets.push(speechWords.length);
+          }
+          if (progress.completedChunks > 0) {
+            confirmedSpeechWordOffset =
+              flushSpeechOffsets[progress.completedChunks - 1] ?? speechWords.length;
+          }
+          whisperConfirmed = progress.confirmedTranscript;
+          whisperInterim = progress.interimTranscript;
+          renderLiveHybridText();
+
+          if (manualStopRef.current) {
+            setEvaluatingStageBn(
+              progress.pendingChunks > 1
+                ? `শেষ ${toBnDigits(progress.pendingChunks)}টি অংশ যাচাই হচ্ছে...`
+                : 'শেষ অংশ যাচাই হচ্ছে...',
+            );
+          }
+        },
+        () => {
+          // If companion SpeechRecognition silenced the hardware mic, drop companion only
+          stopCompanionRec();
+        },
+      );
+
+      await session.start(stream, precreatedCtx);
+      prewarmedAudioCtxRef.current = null;
+      liveWhisperSessionRef.current = session;
+      setLiveCaptureMode('whisper');
+      void startWebAudioMonitor(stream);
+      setIsRecording(true);
+      if (!timerRef.current) {
+        timerRef.current = window.setInterval(() => {
+          setRecordingSeconds((s) => s + 1);
+        }, 1000);
+      }
+
+      // Launch parallel instant live-typing companion ONLY on desktop browsers
+      const win = window as unknown as {
+        SpeechRecognition?: new () => SpeechRecognitionLike;
+        webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+      };
+      const SpeechRecCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+      if (SpeechRecCtor && !manualStopRef.current && !isMobileDevice) {
+        const launchCompanion = () => {
+          if (companionStopped || manualStopRef.current) return;
+          try {
+            const rec = new SpeechRecCtor();
+            rec.lang = 'ar-SA';
+            rec.continuous = true;
+            rec.interimResults = true;
+            let sessionLatest = '';
+
+            rec.onresult = (event) => {
+              if (companionStopped || manualStopRef.current) return;
+              let sFinal = '';
+              let sInterim = '';
+              for (let i = 0; i < event.results.length; i++) {
+                const chunk = event.results[i][0]?.transcript ?? '';
+                if (event.results[i].isFinal) {
+                  sFinal += `${chunk} `;
+                } else {
+                  sInterim += `${chunk} `;
+                }
+              }
+              sessionLatest = `${sFinal}${sInterim}`.trim();
+              const full = `${companionAccumulated}${sessionLatest}`.trim();
+              speechWords = full ? full.split(/\s+/) : [];
+              renderLiveHybridText();
+            };
+
+            rec.onerror = (ev) => {
+              if (ev.error !== 'no-speech') {
+                stopCompanionRec();
+              }
+            };
+
+            rec.onend = () => {
+              if (sessionLatest.trim()) {
+                companionAccumulated = `${companionAccumulated}${sessionLatest.trim()} `;
+              }
+              if (!companionStopped && !manualStopRef.current) {
+                try {
+                  launchCompanion();
+                } catch {
+                  stopCompanionRec();
+                }
+              }
+            };
+
+            rec.start();
+            companionRec = rec;
+          } catch {
+            stopCompanionRec();
+          }
+        };
+        launchCompanion();
+      }
+
+      return true;
+    } catch {
+      companionStopFnRef.current?.();
+      companionStopFnRef.current = null;
+      precreatedCtx?.close().catch(() => {});
+      prewarmedAudioCtxRef.current = null;
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+      }
+      return false;
+    }
+  };
+
   const startRecitation = async () => {
+    stopQuranAudio();
+    stopMushafAudio();
+    if (speechRestartTimerRef.current) {
+      window.clearTimeout(speechRestartTimerRef.current);
+      speechRestartTimerRef.current = null;
+    }
+    if (speechNoResultTimerRef.current) {
+      window.clearTimeout(speechNoResultTimerRef.current);
+      speechNoResultTimerRef.current = null;
+    }
     setErrorMsg('');
-    setEvaluation(null);
+    applyEvaluation(null);
     setSubmitted(false);
+    setLiveConfirmedTranscript('');
+    setLiveInterimTranscript('');
     setLiveTranscript('');
+    setLiveChunkStats({ completed: 0, pending: 0 });
     transcriptRef.current = '';
     audioChunksRef.current = [];
     setRecordingSeconds(0);
@@ -616,13 +1304,53 @@ export function StudentView({
     speechErrorRef.current = null;
     hadSpeechResultRef.current = false;
     hadVoiceActivityRef.current = false;
-    restartSpeechRef.current = null;
     recordingStartMsRef.current = Date.now();
     activeVoiceMsRef.current = 0;
     currentStretchMsRef.current = 0;
     gapDipMsRef.current = 0;
     longestStretchMsRef.current = 0;
     usedWebAudioRef.current = false;
+    manualStopRef.current = false;
+
+    const isMobileDevice =
+      typeof navigator !== 'undefined' &&
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
+    // Pre-unlock an AudioContext synchronously within the tap gesture for mobile Safari/Chrome
+    const createPrewarmedAudioCtx = (): AudioContext | null => {
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) return null;
+        const ctx = new AudioCtx();
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+        prewarmedAudioCtxRef.current = ctx;
+        return ctx;
+      } catch {
+        return null;
+      }
+    };
+
+    // 0. Optional On-Device কুরআন AI (অফলাইন) Mode:
+    // Record audio via cross-browser MediaRecorder alongside Web Audio API pace/Madd monitor,
+    // and ensure the ONNX Whisper worker starts warming up cleanly.
+    if (engineMode === 'quran-ai') {
+      if (getQuranAiState().status !== 'ready') {
+        void loadQuranAiModel().catch(() => {});
+      }
+
+      const recorded = await startMediaRecorderFallback();
+      if (recorded) return;
+
+      setErrorMsg(
+        'মাইক্রোফোনের অনুমতি পাওয়া যায়নি। ব্রাউজার সেটিংস থেকে মাইক অনুমতি দিন অথবা দ্রুত মোড ব্যবহার করুন।',
+      );
+      setShowManualInput(true);
+      return;
+    }
 
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
@@ -631,81 +1359,140 @@ export function StudentView({
     const SpeechRecCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
 
     // 1. Primary path (100% Free, No API Key, Unlimited): Browser SpeechRecognition (ar-SA)
+    // On mobile, continuous=false + clean 50ms auto-relaunch avoids Android Chrome's continuous interimResults stall.
     if (SpeechRecCtor) {
       try {
-        manualStopRef.current = false;
+        setLiveCaptureMode('speech');
         let accumulatedFinal = '';
         let switchedToFallback = false;
+        let fastEmptyRestarts = 0;
+        let sessionStartedAt = Date.now();
+
+        const switchFromSpeechToFallback = (errCode: string, activeRec?: SpeechRecognitionLike) => {
+          if (switchedToFallback || manualStopRef.current) return;
+          speechErrorRef.current = errCode;
+          switchedToFallback = true;
+          if (speechRestartTimerRef.current) {
+            window.clearTimeout(speechRestartTimerRef.current);
+            speechRestartTimerRef.current = null;
+          }
+          if (speechNoResultTimerRef.current) {
+            window.clearTimeout(speechNoResultTimerRef.current);
+            speechNoResultTimerRef.current = null;
+          }
+          recognitionRef.current = null;
+          stopWebAudioMonitor();
+          try {
+            activeRec?.abort?.();
+          } catch {
+            // ignore
+          }
+          const startFallback =
+            getWhisperState().status === 'ready'
+              ? startWhisperLiveCapture()
+              : startMediaRecorderFallback();
+          void startFallback.then((started) => {
+            if (!started && !manualStopRef.current) {
+              manualStopRef.current = true;
+              setIsRecording(false);
+              if (timerRef.current) {
+                window.clearInterval(timerRef.current);
+                timerRef.current = null;
+              }
+              setErrorMsg(
+                errCode === 'network'
+                  ? 'স্পিচ সার্ভিসে সংযোগ পাওয়া যায়নি। Google Chrome ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।'
+                  : 'মাইক্রোফোন চালু করা যায়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
+              );
+              setShowManualInput(true);
+            }
+          });
+        };
 
         const launchRecognizer = () => {
           if (manualStopRef.current || switchedToFallback) return;
+          sessionStartedAt = Date.now();
           const rec = new SpeechRecCtor();
           rec.lang = 'ar-SA';
-          rec.continuous = true;
+          // Critical mobile fix: Android Chrome Web Speech frequently suppresses interimResults when continuous=true
+          rec.continuous = !isMobileDevice;
           rec.interimResults = true;
 
           let sessionFinal = '';
           let sessionLatest = '';
 
           rec.onaudiostart = () => {
-            if (
-              !manualStopRef.current &&
-              !switchedToFallback &&
-              !disableConcurrentAudioRef.current &&
-              !webAudioDelayTimerRef.current &&
-              !audioSampleTimerRef.current
-            ) {
-              // Wait 250ms after SpeechRecognition opens the mic before attaching Web Audio analyser
-              webAudioDelayTimerRef.current = window.setTimeout(() => {
-                webAudioDelayTimerRef.current = null;
-                if (!manualStopRef.current && !switchedToFallback && !disableConcurrentAudioRef.current) {
-                  void startWebAudioMonitor();
-                }
-              }, 250);
-            }
+            setIsWebAudioActive(true);
+            setVoiceLevel(18);
+            void startPassiveDesktopRecorder();
+          };
+
+          rec.onsoundstart = () => {
+            hadVoiceActivityRef.current = true;
+            setVoiceLevel(42);
+          };
+
+          rec.onspeechstart = () => {
+            hadVoiceActivityRef.current = true;
+            setVoiceLevel(68);
+          };
+
+          rec.onspeechend = () => {
+            setVoiceLevel(20);
           };
 
           rec.onresult = (event) => {
+            fastEmptyRestarts = 0;
+            if (speechNoResultTimerRef.current) {
+              window.clearTimeout(speechNoResultTimerRef.current);
+              speechNoResultTimerRef.current = null;
+            }
             let interim = '';
-            sessionFinal = '';
+            let currentFinal = '';
             for (let i = 0; i < event.results.length; i++) {
               const chunk = event.results[i][0]?.transcript ?? '';
               if (event.results[i].isFinal) {
-                sessionFinal += `${chunk} `;
+                currentFinal += `${chunk} `;
               } else {
-                interim += chunk;
+                interim += `${chunk} `;
               }
             }
-            sessionLatest = `${sessionFinal}${interim}`.trim();
+            sessionFinal = currentFinal;
+            const confirmed = `${accumulatedFinal}${currentFinal}`.trim();
+            const liveInterim = interim.trim();
+            sessionLatest = `${currentFinal}${interim}`.trim();
+
             if (sessionLatest) {
               hadSpeechResultRef.current = true;
+              hadVoiceActivityRef.current = true;
+              setVoiceLevel(liveInterim ? 75 : 48);
             }
-            const combined = `${accumulatedFinal}${sessionLatest}`.trim();
+
+            const combined = [confirmed, liveInterim].filter(Boolean).join(' ');
             if (combined || !transcriptRef.current) {
               transcriptRef.current = combined;
+              setLiveConfirmedTranscript(confirmed);
+              setLiveInterimTranscript(liveInterim);
               setLiveTranscript(combined);
             }
           };
 
           rec.onerror = (ev) => {
             if (ev.error === 'no-speech') {
-              return;
-            }
-
-            // If Web Audio monitor was starting or active and caused audio-capture/aborted, release Web Audio immediately
-            if (
-              (ev.error === 'audio-capture' || ev.error === 'aborted') &&
-              (acousticStreamRef.current || webAudioStartingRef.current || webAudioDelayTimerRef.current)
-            ) {
-              disableConcurrentAudioRef.current = true;
-              usedWebAudioRef.current = false;
-              stopWebAudioMonitor();
+              setVoiceLevel(14);
+              if (!hadSpeechResultRef.current && getWhisperState().status === 'ready') {
+                switchFromSpeechToFallback('no-speech', rec);
+              }
               return;
             }
 
             if (ev.error === 'not-allowed') {
               speechErrorRef.current = 'not-allowed';
               manualStopRef.current = true;
+              if (speechNoResultTimerRef.current) {
+                window.clearTimeout(speechNoResultTimerRef.current);
+                speechNoResultTimerRef.current = null;
+              }
               stopWebAudioMonitor();
               setErrorMsg(
                 'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। ব্রাউজার থেকে মাইক অনুমতি দিন অথবা নিচের বিকল্প ব্যবহার করুন।',
@@ -719,53 +1506,78 @@ export function StudentView({
               return;
             }
 
-            // Fatal SpeechRecognition errors (network / service-not-allowed / language-not-supported / unrecoverable audio-capture):
-            // Switch smoothly to MediaRecorder fallback so user audio isn't lost.
+            if (ev.error === 'aborted') {
+              if (passiveRecorderActiveRef.current && !hadSpeechResultRef.current) {
+                disableConcurrentAudioRef.current = true;
+                void stopPassiveDesktopRecorder();
+              }
+              fastEmptyRestarts++;
+              const maxAbortedRestarts = isMobileDevice ? 4 : 2;
+              if (fastEmptyRestarts >= maxAbortedRestarts && !hadSpeechResultRef.current) {
+                switchFromSpeechToFallback('aborted', rec);
+              }
+              return;
+            }
+
+            // Fatal SpeechRecognition errors (network / service-not-allowed / language-not-supported / audio-capture):
             if (
               ev.error === 'network' ||
               ev.error === 'service-not-allowed' ||
               ev.error === 'language-not-supported' ||
               ev.error === 'audio-capture'
             ) {
-              speechErrorRef.current = ev.error;
-              switchedToFallback = true;
-              recognitionRef.current = null;
-              stopWebAudioMonitor();
-              try {
-                rec.abort?.();
-              } catch {
-                // ignore
+              if (ev.error === 'audio-capture' && passiveRecorderActiveRef.current) {
+                disableConcurrentAudioRef.current = true;
+                void stopPassiveDesktopRecorder();
+                return;
               }
-              void startMediaRecorderFallback().then((started) => {
-                if (!started && !manualStopRef.current) {
-                  manualStopRef.current = true;
-                  setIsRecording(false);
-                  if (timerRef.current) {
-                    window.clearInterval(timerRef.current);
-                    timerRef.current = null;
-                  }
-                  setErrorMsg(
-                    ev.error === 'network'
-                      ? 'স্পিচ সার্ভিসে সংযোগ পাওয়া যায়নি। Google Chrome ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।'
-                      : 'মাইক্রোফোন চালু করা যায়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
-                  );
-                  setShowManualInput(true);
-                }
-              });
+              switchFromSpeechToFallback(ev.error, rec);
             }
           };
 
           rec.onend = () => {
-            if (sessionFinal.trim()) {
-              accumulatedFinal = `${accumulatedFinal}${sessionFinal}`;
-            } else if (sessionLatest.trim()) {
-              accumulatedFinal = `${accumulatedFinal}${sessionLatest} `;
+            const committedChunk = sessionFinal.trim() || sessionLatest.trim();
+            sessionFinal = '';
+            sessionLatest = '';
+
+            if (committedChunk) {
+              fastEmptyRestarts = 0;
+              accumulatedFinal = `${accumulatedFinal}${committedChunk} `;
+              const preserved = accumulatedFinal.trim();
+              transcriptRef.current = preserved;
+              setLiveConfirmedTranscript(preserved);
+              setLiveInterimTranscript('');
+              setLiveTranscript(preserved);
+            } else if (Date.now() - sessionStartedAt < 800) {
+              fastEmptyRestarts++;
             }
+
+            const maxFastRestarts = isMobileDevice ? 5 : 3;
+            if (fastEmptyRestarts >= maxFastRestarts && !hadSpeechResultRef.current) {
+              switchFromSpeechToFallback(speechErrorRef.current || 'service-not-allowed', rec);
+              return;
+            }
+
             if (!manualStopRef.current && !switchedToFallback) {
-              try {
-                launchRecognizer();
-              } catch {
-                // Stop gracefully if browser blocks restart
+              if (isMobileDevice) {
+                // Brief pause avoids Android SpeechRecognizer InvalidStateError on immediate re-start
+                if (speechRestartTimerRef.current) {
+                  window.clearTimeout(speechRestartTimerRef.current);
+                }
+                speechRestartTimerRef.current = window.setTimeout(() => {
+                  speechRestartTimerRef.current = null;
+                  try {
+                    launchRecognizer();
+                  } catch {
+                    switchFromSpeechToFallback('service-not-allowed', rec);
+                  }
+                }, 50);
+              } else {
+                try {
+                  launchRecognizer();
+                } catch {
+                  switchFromSpeechToFallback('service-not-allowed', rec);
+                }
               }
             }
           };
@@ -774,47 +1586,149 @@ export function StudentView({
           recognitionRef.current = rec;
         };
 
-        restartSpeechRef.current = launchRecognizer;
         launchRecognizer();
         setIsRecording(true);
         timerRef.current = window.setInterval(() => {
           setRecordingSeconds((s) => s + 1);
         }, 1000);
+
+        // If mobile SpeechRecognition stalls silently with 0 words for 4.5s and offline Whisper is ready, seamlessly fail over
+        if (isMobileDevice) {
+          speechNoResultTimerRef.current = window.setTimeout(() => {
+            speechNoResultTimerRef.current = null;
+            if (
+              !manualStopRef.current &&
+              !switchedToFallback &&
+              !hadSpeechResultRef.current &&
+              getWhisperState().status === 'ready'
+            ) {
+              switchFromSpeechToFallback('no-speech', recognitionRef.current ?? undefined);
+            }
+          }, 4500);
+        }
         return;
       } catch {
-        // Fall through to MediaRecorder fallback if SpeechRecognition constructor fails
+        // Fall through to fallback if SpeechRecognition constructor fails
       }
     }
 
-    // 2. Fallback ONLY for browsers without Web Speech API (e.g., Firefox)
-    const fallbackOk = await startMediaRecorderFallback();
-    if (fallbackOk) {
-      return;
+    // 2. If Web Speech API is unavailable (e.g. Firefox / restricted iOS WebView):
+    // Use local Whisper session ONLY if already ready, otherwise show friendly Chrome notice + open manual input.
+    if (getWhisperState().status === 'ready') {
+      const prewarmedCtx = createPrewarmedAudioCtx();
+      const whisperFallbackOk = await startWhisperLiveCapture(prewarmedCtx);
+      if (whisperFallbackOk) return;
     }
 
-    setErrorMsg('মাইক্রোফোন চালু করা যায়নি বা এই ব্রাউজারে সমর্থিত নয়। অনুগ্রহ করে Google Chrome ব্যবহার করুন বা নিচে আরবি লিখে যাচাই করুন।');
+    setErrorMsg(
+      'এই ব্রাউজারে সরাসরি আরবি ভয়েস শনাক্তকরণ সমর্থিত নয় (Firefox বা সীমাবদ্ধ WebView)। অনুগ্রহ করে Android বা Desktop-এ Google Chrome ব্যবহার করুন, অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
+    );
     setShowManualInput(true);
   };
 
   const stopRecitation = () => {
     setIsRecording(false);
     manualStopRef.current = true;
+    if (speechRestartTimerRef.current) {
+      window.clearTimeout(speechRestartTimerRef.current);
+      speechRestartTimerRef.current = null;
+    }
+    if (speechNoResultTimerRef.current) {
+      window.clearTimeout(speechNoResultTimerRef.current);
+      speechNoResultTimerRef.current = null;
+    }
+    companionStopFnRef.current?.();
+    companionStopFnRef.current = null;
     stopWebAudioMonitor();
     if (timerRef.current) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
 
+    // Live background-chunked Quran Whisper session: only the final tail remains to finalize!
+    const liveSession = liveWhisperSessionRef.current;
+    if (liveSession) {
+      liveWhisperSessionRef.current = null;
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+      }
+      setIsEvaluating(true);
+      setErrorMsg('');
+      setEvaluatingStageBn('শেষ অংশ যাচাই হচ্ছে...');
+      void liveSession
+        .stopAndFinalizeWithAudio()
+        .then(({ transcript: finalTranscript, pcm16k, chunkSegments }) => {
+          const cleaned = finalTranscript.trim();
+          if (!cleaned) {
+            setErrorMsg('কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন।');
+            setIsEvaluating(false);
+            return;
+          }
+          const durationSec =
+            recordingStartMsRef.current > 0
+              ? Math.max(1, (Date.now() - recordingStartMsRef.current) / 1000)
+              : Math.max(1, recordingSeconds);
+          const hasAudio = pcm16k.length >= 1600;
+          const spokenWordRanges = hasAudio
+            ? alignSpokenWordsToPcmRanges(pcm16k, splitArabicWords(cleaned), chunkSegments)
+            : undefined;
+          const result = evaluateRecitationDeterministic(
+            displayedAyahs,
+            cleaned,
+            'whisper-harakat',
+            {
+              checkHarakat: true,
+              spokenWordRanges,
+              allowLeadingBismillah:
+                ayahFrom === 1 && selectedSurahId !== 1 && selectedSurahId !== 9,
+            },
+          );
+          if (hasAudio) {
+            const wavBlob = encodePcm16kToWavBlob(pcm16k);
+            const audioUrl = URL.createObjectURL(wavBlob);
+            registerRecordedPcm16k(audioUrl, pcm16k);
+            result.userAudioUrl = audioUrl;
+            result.userAudioDurationSec = Number((pcm16k.length / 16000).toFixed(1));
+          }
+          if (recordingStartMsRef.current > 0) {
+            result.acoustic = buildAcousticAnalysis({
+              durationSeconds: durationSec,
+              activeVoiceSeconds: activeVoiceMsRef.current / 1000,
+              longestStretchSeconds: longestStretchMsRef.current / 1000,
+              usedWebAudio: usedWebAudioRef.current,
+              spokenWordCount: splitArabicWords(cleaned).length,
+              targetAyahs: displayedAyahs,
+            });
+          }
+          applyEvaluation(result);
+          setSubmitted(false);
+          setIsEvaluating(false);
+        })
+        .catch((err) => {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'অফলাইন হরকত AI বিশ্লেষণে সমস্যা হয়েছে। আবার চেষ্টা করুন।';
+          setErrorMsg(msg);
+          setIsEvaluating(false);
+        });
+      return;
+    }
+
     const activeRec = recognitionRef.current;
     if (activeRec) {
       let finished = false;
+      const passiveBlobPromise = stopPassiveDesktopRecorder();
       const finalize = () => {
         if (finished) return;
         finished = true;
         recognitionRef.current = null;
-        runEvaluation(null, transcriptRef.current);
+        void passiveBlobPromise.then((blob) => {
+          void runEvaluation(blob, transcriptRef.current);
+        });
       };
-      const safetyTimer = window.setTimeout(finalize, 650);
+      const safetyTimer = window.setTimeout(finalize, 350);
       activeRec.onend = () => {
         window.clearTimeout(safetyTimer);
         finalize();
@@ -828,6 +1742,8 @@ export function StudentView({
       return;
     }
 
+    void stopPassiveDesktopRecorder();
+
     const recorder = mediaRecorderRef.current;
     if (recorder && recorder.state !== 'inactive') {
       recorder.onstop = () => {
@@ -838,7 +1754,7 @@ export function StudentView({
           mediaStreamRef.current = null;
         }
         mediaRecorderRef.current = null;
-        runEvaluation(blob, transcriptRef.current);
+        void runEvaluation(blob, transcriptRef.current);
       };
       recorder.stop();
     } else {
@@ -846,7 +1762,7 @@ export function StudentView({
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
         mediaStreamRef.current = null;
       }
-      runEvaluation(null, transcriptRef.current);
+      void runEvaluation(null, transcriptRef.current);
     }
   };
 
@@ -860,8 +1776,39 @@ export function StudentView({
     runEvaluation(null, manualArabicText.trim());
   };
 
+  const handleQuickAddStudent = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = quickStudentName.trim();
+    if (!trimmed) return;
+    onAddStudent({
+      name: trimmed,
+      jamaat: 'হিফজ',
+      currentPara: selectedPara,
+      completedParas: 0,
+    });
+    setQuickStudentName('');
+  };
+
   const handleSubmitSabak = () => {
-    if (!evaluation || !activeStudent || submitted) return;
+    if (!evaluation || submitted) return;
+    if (isKhatamMode) {
+      onLogKhatamSession?.({
+        para: selectedPara,
+        surahId: selectedSurahId,
+        surahNameBn: surahMeta.nameBn,
+        ayahFrom,
+        ayahTo,
+        score: evaluation.score,
+        mistakesCount: evaluation.mistakesCount,
+        source: 'recitation',
+      });
+      setSubmitted(true);
+      return;
+    }
+    if (!activeStudent) {
+      setErrorMsg('সবক জমা দিতে উপরে ছাত্রের নাম যুক্ত করুন অথবা উস্তাদ ট্যাব থেকে ছাত্র যোগ করুন।');
+      return;
+    }
     const newRecord: SabakRecord = {
       id: `rec-${Date.now()}`,
       date: getLocalDateKey(),
@@ -882,14 +1829,85 @@ export function StudentView({
     setSubmitted(true);
   };
 
-  const handleRetry = () => {
-    setEvaluation(null);
+  const handleCompleteKhatamChunk = () => {
+    if (!isKhatamMode) return;
+    onLogKhatamSession?.({
+      para: selectedPara,
+      surahId: selectedSurahId,
+      surahNameBn: surahMeta.nameBn,
+      ayahFrom,
+      ayahTo,
+      score: evaluation?.score,
+      mistakesCount: evaluation?.mistakesCount,
+      source: evaluation ? 'recitation' : 'manual',
+    });
+    if (evaluation) {
+      setSubmitted(true);
+    }
+    const next = getNextKhatamRange(selectedSurahId, ayahTo, true, 5);
+    setSelectedPara(next.para);
+    setSelectedSurahId(next.surahId);
+    setAyahFrom(next.ayahFrom);
+    setAyahTo(next.ayahTo);
+    applyEvaluation(null);
     setSubmitted(false);
+    setLiveConfirmedTranscript('');
+    setLiveInterimTranscript('');
+    setLiveTranscript('');
+  };
+
+  const handleJumpToKhatamRange = (
+    para: number,
+    surahId: number,
+    fromAyah: number,
+    toAyah: number,
+  ) => {
+    stopQuranAudio();
+    stopMushafAudio();
+    setMushafAudioError('');
+    setSelectedPara(para);
+    setSelectedSurahId(surahId);
+    setAyahFrom(fromAyah);
+    setAyahTo(toAyah);
+    applyEvaluation(null);
+    setSubmitted(false);
+    setErrorMsg('');
+  };
+
+  const handleRetry = () => {
+    stopQuranAudio();
+    stopMushafAudio();
+    applyEvaluation(null);
+    setSubmitted(false);
+    setLiveConfirmedTranscript('');
+    setLiveInterimTranscript('');
     setLiveTranscript('');
     setErrorMsg('');
   };
 
-  // Student progress stats
+  // Student progress stats (or Personal Khatam records mapped for chart reuse)
+  const khatamChartRecords = useMemo<SabakRecord[]>(() => {
+    if (!khatamState) return [];
+    return khatamState.history
+      .filter((h) => typeof h.score === 'number')
+      .map((h) => ({
+        id: h.id,
+        date: h.date,
+        timestamp: h.timestamp,
+        studentId: 'khatam-self',
+        studentName: khatamState.readerName || 'আমি',
+        para: h.para,
+        surahId: h.surahId,
+        surahNameBn: h.surahNameBn,
+        ayahFrom: h.ayahFrom,
+        ayahTo: h.ayahTo,
+        sabakType: 'sabak',
+        score: h.score ?? 100,
+        mistakesCount: h.mistakesCount ?? 0,
+        weakAyahs: [],
+      }));
+  }, [khatamState]);
+
   const studentStreak = useMemo(
     () => (activeStudent ? calculateStreak(records, activeStudent.id) : 0),
     [records, activeStudent],
@@ -898,132 +1916,287 @@ export function StudentView({
     () => (activeStudent ? calculateWeeklyActiveDays(records, activeStudent.id) : 0),
     [records, activeStudent],
   );
+  const studentRecordsSorted = useMemo(() => {
+    if (!activeStudent) return [];
+    return records
+      .filter((r) => r.studentId === activeStudent.id)
+      .slice()
+      .sort((a, b) => {
+        const ta = Date.parse(a.timestamp);
+        const tb = Date.parse(b.timestamp);
+        if (Number.isFinite(ta) && Number.isFinite(tb) && tb !== ta) {
+          return tb - ta;
+        }
+        return 0;
+      });
+  }, [records, activeStudent]);
+
   const studentRecentRecords = useMemo(
-    () =>
-      activeStudent
-        ? records.filter((r) => r.studentId === activeStudent.id).slice(0, 5)
-        : [],
-    [records, activeStudent],
+    () => studentRecordsSorted.slice(0, 5),
+    [studentRecordsSorted],
   );
+
+  const lastOverallSabak = useMemo(() => {
+    if (isKhatamMode && khatamState?.hasStarted) {
+      return {
+        surahId: khatamState.currentSurahId,
+        surahNameBn: getSurahMeta(khatamState.currentSurahId).nameBn,
+        ayahFrom: Math.max(1, khatamState.currentAyah),
+        ayahTo: Math.max(1, khatamState.currentAyah),
+      };
+    }
+    return studentRecordsSorted[0] ?? null;
+  }, [isKhatamMode, khatamState, studentRecordsSorted]);
+
+  const lastSurahSabak = useMemo(() => {
+    if (isKhatamMode && khatamState?.hasStarted) {
+      if (khatamState.currentSurahId > selectedSurahId) {
+        return {
+          surahId: selectedSurahId,
+          surahNameBn: surahMeta.nameBn,
+          ayahFrom: 1,
+          ayahTo: surahMeta.totalVerses,
+        };
+      }
+      if (khatamState.currentSurahId === selectedSurahId && khatamState.currentAyah > 0) {
+        return {
+          surahId: selectedSurahId,
+          surahNameBn: surahMeta.nameBn,
+          ayahFrom: 1,
+          ayahTo: khatamState.currentAyah,
+        };
+      }
+      return null;
+    }
+    return studentRecordsSorted.find((r) => r.surahId === selectedSurahId) ?? null;
+  }, [isKhatamMode, khatamState, selectedSurahId, surahMeta, studentRecordsSorted]);
+
+  const lastJuzSabak = useMemo(() => {
+    if (isKhatamMode && khatamState?.hasStarted) {
+      if (
+        isSurahAyahRangeInJuz(
+          selectedPara,
+          khatamState.currentSurahId,
+          1,
+          Math.max(1, khatamState.currentAyah),
+        )
+      ) {
+        return {
+          surahId: khatamState.currentSurahId,
+          surahNameBn: getSurahMeta(khatamState.currentSurahId).nameBn,
+          ayahFrom: 1,
+          ayahTo: Math.max(1, khatamState.currentAyah),
+        };
+      }
+      const juzMeta = getJuzMeta(selectedPara);
+      if (khatamState.currentSurahId > juzMeta.endSurah) {
+        return {
+          surahId: juzMeta.endSurah,
+          surahNameBn: getSurahMeta(juzMeta.endSurah).nameBn,
+          ayahFrom: 1,
+          ayahTo: juzMeta.endAyah,
+        };
+      }
+      return null;
+    }
+    return (
+      studentRecordsSorted.find((r) =>
+        isSurahAyahRangeInJuz(selectedPara, r.surahId, r.ayahFrom, r.ayahTo),
+      ) ?? null
+    );
+  }, [isKhatamMode, khatamState, selectedPara, studentRecordsSorted]);
+
+  const surahProgress = useMemo(
+    () =>
+      lastSurahSabak
+        ? getSurahCompletionFromSabak(selectedSurahId, lastSurahSabak.ayahTo)
+        : { completedAyahs: 0, totalAyahs: surahMeta.totalVerses, percent: 0 },
+    [lastSurahSabak, selectedSurahId, surahMeta.totalVerses],
+  );
+
+  const juzProgress = useMemo(
+    () =>
+      lastJuzSabak
+        ? getJuzCompletionFromSabak(selectedPara, lastJuzSabak.surahId, lastJuzSabak.ayahTo)
+        : { completedAyahs: 0, totalAyahs: getJuzTotalAyahs(selectedPara), percent: 0 },
+    [lastJuzSabak, selectedPara],
+  );
+
+  const activeProgress = progressScope === 'surah' ? surahProgress : juzProgress;
+  const activeSabakForScope = progressScope === 'surah' ? lastSurahSabak : lastJuzSabak;
+  const selectedJuzMeta = useMemo(() => getJuzMeta(selectedPara), [selectedPara]);
+  const activeScopeTitle =
+    progressScope === 'surah'
+      ? surahMeta.nameBn
+      : `পারা ${toBnDigits(selectedPara)} (${selectedJuzMeta.nameBn})`;
 
   const formattedTimer = `${toBnDigits(String(Math.floor(recordingSeconds / 60)).padStart(2, '0'))}:${toBnDigits(String(recordingSeconds % 60).padStart(2, '0'))}`;
 
   return (
     <div className="space-y-5">
-      {/* Top Row: Student Selector + Streak & Weekly Progress */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-        <div className="lg:col-span-5 bg-white rounded-2xl border border-[#DDE7E2] p-4 flex flex-col justify-between gap-3">
-          <div>
-            <label
-              htmlFor="active-student-select"
-              className="block text-xs font-semibold text-[#476357] mb-1.5"
-            >
-              ছাত্র নির্বাচন করুন
-            </label>
-            <select
-              id="active-student-select"
-              value={activeStudent?.id ?? ''}
-              onChange={(e) => onSelectStudent(e.target.value)}
-              className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#F7FAF8] border border-[#CAD9D1] text-[#11261E] font-semibold text-base focus:outline-none focus:border-[#0B3D2E] focus:ring-2 focus:ring-[#0B3D2E]/15"
-            >
-              {students.map((st) => (
-                <option key={st.id} value={st.id}>
-                  {st.name} — পারা {toBnDigits(st.currentPara)} ({st.jamaat})
-                </option>
-              ))}
-            </select>
+      {/* Top Row: Either Personal Khatam Tracker OR Student Selector + Streak */}
+      {isKhatamMode && khatamState ? (
+        <PersonalKhatamPanel
+          khatam={khatamState}
+          onJumpToRange={handleJumpToKhatamRange}
+          onUpdateGoal={(gMode, daily, weekly) =>
+            onUpdateKhatamGoal?.(gMode, daily, weekly)
+          }
+          onUpdateReaderName={(name) => onUpdateKhatamReaderName?.(name)}
+          onUpdateManualPosition={(sId, ay) =>
+            onUpdateKhatamManualPosition?.(sId, ay)
+          }
+          onResetKhatam={() => onResetKhatam?.()}
+        />
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+          <div className="lg:col-span-5 bg-white rounded-2xl border border-[#DDE7E2] p-4 flex flex-col justify-between gap-3">
+            {students.length > 0 ? (
+              <>
+                <div>
+                  <label
+                    htmlFor="active-student-select"
+                    className="block text-xs font-semibold text-[#476357] mb-1.5"
+                  >
+                    ছাত্র নির্বাচন করুন
+                  </label>
+                  <select
+                    id="active-student-select"
+                    value={activeStudent?.id ?? ''}
+                    onChange={(e) => onSelectStudent(e.target.value)}
+                    className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#F7FAF8] border border-[#CAD9D1] text-[#11261E] font-semibold text-base focus:outline-none focus:border-[#0B3D2E] focus:ring-2 focus:ring-[#0B3D2E]/15"
+                  >
+                    {students.map((st) => (
+                      <option key={st.id} value={st.id}>
+                        {st.name} — পারা {toBnDigits(st.currentPara)} ({st.jamaat})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {activeStudent && (
+                  <p className="text-xs text-[#4C665B]">
+                    বর্তমান পারা: {toBnDigits(activeStudent.currentPara)} · সম্পন্ন পারা:{' '}
+                    {toBnDigits(activeStudent.completedParas)}/৩০
+                  </p>
+                )}
+              </>
+            ) : (
+              <form onSubmit={handleQuickAddStudent} className="space-y-2">
+                <label
+                  htmlFor="quick-student-name"
+                  className="block text-xs font-semibold text-[#476357]"
+                >
+                  ছাত্রের নাম যুক্ত করুন (সবক জমা রাখতে)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="quick-student-name"
+                    type="text"
+                    value={quickStudentName}
+                    onChange={(e) => setQuickStudentName(e.target.value)}
+                    placeholder="ছাত্রের নাম লিখুন..."
+                    className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[#F7FAF8] border border-[#CAD9D1] text-sm text-[#11261E] focus:outline-none focus:border-[#0B3D2E]"
+                  />
+                  <button
+                    type="submit"
+                    className="min-h-[44px] px-4 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs sm:text-sm font-semibold shrink-0 cursor-pointer"
+                  >
+                    যুক্ত করুন
+                  </button>
+                </div>
+                <p className="text-[11px] text-[#556E63]">
+                  নাম ছাড়াই সরাসরি তিলাওয়াত অনুশীলন করা যাবে
+                </p>
+              </form>
+            )}
           </div>
-          {activeStudent && (
-            <p className="text-xs text-[#4C665B]">
-              বর্তমান পারা: {toBnDigits(activeStudent.currentPara)} · সম্পন্ন পারা:{' '}
-              {toBnDigits(activeStudent.completedParas)}/৩০
-            </p>
-          )}
-        </div>
 
-        {/* Daily Streak & Weekly Progress Bar */}
-        <div className="lg:col-span-7 bg-white rounded-2xl border border-[#DDE7E2] p-4 grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
-          <div className="flex items-center gap-3.5">
-            <div className="w-12 h-12 rounded-2xl bg-[#FCF6E6] border border-[#EADCB6] flex items-center justify-center text-[#B88A2E] shrink-0">
-              <Flame className="w-6 h-6" />
+          {/* Daily Streak & Weekly Progress Bar */}
+          <div className="lg:col-span-7 bg-white rounded-2xl border border-[#DDE7E2] p-3.5 sm:p-4 grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:gap-4 items-center">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-[#FCF6E6] border border-[#EADCB6] flex items-center justify-center text-[#B88A2E] shrink-0">
+                <Flame className="w-5 h-5 sm:w-6 sm:h-6" />
+              </div>
+              <div>
+                <p className="text-xs font-medium text-[#4C665B]">দৈনিক ধারাবাহিকতা</p>
+                <p className="text-xl sm:text-2xl font-bold text-[#0B3D2E] tabular-nums">
+                  {toBnDigits(studentStreak)} দিন
+                </p>
+              </div>
             </div>
+
             <div>
-              <p className="text-xs font-medium text-[#4C665B]">দৈনিক ধারাবাহিকতা</p>
-              <p className="text-2xl font-bold text-[#0B3D2E] tabular-nums">
-                {toBnDigits(studentStreak)} দিন
+              <div className="flex items-center justify-between text-xs font-medium text-[#4C665B] mb-1.5">
+                <span className="inline-flex items-center gap-1">
+                  <Calendar className="w-3.5 h-3.5 text-[#0B3D2E]" />
+                  সাপ্তাহিক অগ্রগতি
+                </span>
+                <span className="font-bold text-[#0B3D2E] tabular-nums">
+                  {toBnDigits(weeklyDays)}/৭ দিন
+                </span>
+              </div>
+              <div
+                className="w-full h-3 rounded-full bg-[#EAF1ED] overflow-hidden"
+                role="progressbar"
+                aria-valuenow={weeklyDays}
+                aria-valuemin={0}
+                aria-valuemax={7}
+                aria-label="সাপ্তাহিক অগ্রগতি"
+              >
+                <div
+                  className="h-full rounded-full bg-[#0B3D2E] transition-all duration-300"
+                  style={{ width: `${Math.min(100, Math.round((weeklyDays / 7) * 100))}%` }}
+                />
+              </div>
+              <p className="text-[11px] text-[#5B7469] mt-1">
+                নিয়মিত ৭ দিন সবক জমা দিলে সাপ্তাহিক লক্ষ্য পূর্ণ হবে
               </p>
             </div>
           </div>
-
-          <div>
-            <div className="flex items-center justify-between text-xs font-medium text-[#4C665B] mb-1.5">
-              <span className="inline-flex items-center gap-1">
-                <Calendar className="w-3.5 h-3.5 text-[#0B3D2E]" />
-                সাপ্তাহিক অগ্রগতি
-              </span>
-              <span className="font-bold text-[#0B3D2E] tabular-nums">
-                {toBnDigits(weeklyDays)}/৭ দিন
-              </span>
-            </div>
-            <div
-              className="w-full h-3 rounded-full bg-[#EAF1ED] overflow-hidden"
-              role="progressbar"
-              aria-valuenow={weeklyDays}
-              aria-valuemin={0}
-              aria-valuemax={7}
-              aria-label="সাপ্তাহিক অগ্রগতি"
-            >
-              <div
-                className="h-full rounded-full bg-[#0B3D2E] transition-all duration-300"
-                style={{ width: `${Math.min(100, Math.round((weeklyDays / 7) * 100))}%` }}
-              />
-            </div>
-            <p className="text-[11px] text-[#5B7469] mt-1">
-              নিয়মিত ৭ দিন সবক জমা দিলে সাপ্তাহিক লক্ষ্য পূর্ণ হবে
-            </p>
-          </div>
         </div>
-      </div>
+      )}
 
-      {/* Main Two-Column Workspace on Desktop, Single Column Mobile-First */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left/Top Column: Sabak Controls + Mushaf Selector + Mic CTA */}
-        <div className="lg:col-span-5 space-y-4">
-          {/* 1. Sabak Type Picker */}
-          <div className="bg-white rounded-2xl border border-[#DDE7E2] p-4">
-            <p className="text-xs font-semibold text-[#476357] mb-2.5">সবকের ধরন বেছে নিন</p>
-            <div className="grid grid-cols-3 gap-2">
-              {(['sabak', 'sabqi', 'manzil'] as SabakType[]).map((type) => {
-                const active = sabakType === type;
-                return (
-                  <button
-                    key={type}
-                    type="button"
-                    onClick={() => setSabakType(type)}
-                    className={`min-h-[58px] px-2 py-2.5 rounded-xl border text-center transition-colors cursor-pointer flex flex-col items-center justify-center ${
-                      active
-                        ? 'bg-[#0B3D2E] text-white border-[#0B3D2E] shadow-xs'
-                        : 'bg-[#F7FAF8] text-[#17352A] border-[#D6E3DC] hover:bg-[#EDF4F0]'
-                    }`}
-                  >
-                    <span className="text-sm sm:text-base font-bold leading-tight whitespace-nowrap">
-                      {SABAK_TYPE_LABELS[type].label}
-                    </span>
-                    <span
-                      className={`text-[11px] mt-0.5 leading-tight ${
-                        active ? 'text-[#E8D7A8]' : 'text-[#556E63]'
+      {/* Main Two-Column Workspace on Desktop, Ergonomic Reading-First Order on Mobile */}
+      <div className="flex flex-col gap-4 lg:grid lg:grid-cols-12 lg:gap-5 lg:items-start">
+        {/* Left Column on Desktop (contents on mobile for seamless card ordering) */}
+        <div className="contents lg:block lg:col-span-5 lg:space-y-4">
+          {/* 1. Sabak Type Picker (Shown in Student mode; hidden in Personal Khatam mode) */}
+          {!isKhatamMode && (
+            <div className="order-1 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-3.5 sm:p-4">
+              <p className="text-xs font-semibold text-[#476357] mb-2">সবকের ধরন বেছে নিন</p>
+              <div className="grid grid-cols-3 gap-2">
+                {(['sabak', 'sabqi', 'manzil'] as SabakType[]).map((type) => {
+                  const active = sabakType === type;
+                  return (
+                    <button
+                      key={type}
+                      type="button"
+                      onClick={() => setSabakType(type)}
+                      className={`min-h-[54px] sm:min-h-[58px] px-2 py-2 rounded-xl border text-center transition-colors cursor-pointer flex flex-col items-center justify-center ${
+                        active
+                          ? 'bg-[#0B3D2E] text-white border-[#0B3D2E] shadow-xs'
+                          : 'bg-[#F7FAF8] text-[#17352A] border-[#D6E3DC] hover:bg-[#EDF4F0]'
                       }`}
                     >
-                      {type === 'sabak' ? 'নতুন' : type === 'sabqi' ? 'সদ্য মুখস্থ' : 'পুরনো পারা'}
-                    </span>
-                  </button>
-                );
-              })}
+                      <span className="text-sm sm:text-base font-bold leading-tight whitespace-nowrap">
+                        {SABAK_TYPE_LABELS[type].label}
+                      </span>
+                      <span
+                        className={`text-[11px] mt-0.5 leading-tight ${
+                          active ? 'text-[#E8D7A8]' : 'text-[#556E63]'
+                        }`}
+                      >
+                        {type === 'sabak' ? 'নতুন' : type === 'sabqi' ? 'সদ্য মুখস্থ' : 'পুরনো পারা'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
+          )}
 
           {/* 2. Para / Surah / Ayah Range Picker */}
-          <div className="bg-white rounded-2xl border border-[#DDE7E2] p-4 space-y-3.5">
+          <div className="order-2 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-3.5 sm:p-4 space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-3">
               <div>
                 <label
@@ -1115,10 +2288,309 @@ export function StudentView({
                 </select>
               </div>
             </div>
+
+            {/* Visual Surah / Juz Progress Bar based on Last Recorded Sabak */}
+            <div className="pt-3.5 border-t border-[#E8F0EC] space-y-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[#476357]">
+                    বর্তমান অগ্রগতি · <span className="text-[#0B3D2E]">{activeScopeTitle}</span>
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <div
+                    className="inline-flex rounded-xl bg-[#F0F5F2] p-1 border border-[#D4E2DB]"
+                    role="group"
+                    aria-label="অগ্রগতির ধরন"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setProgressScope('surah')}
+                      aria-pressed={progressScope === 'surah'}
+                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        progressScope === 'surah'
+                          ? 'bg-[#0B3D2E] text-white'
+                          : 'text-[#476357] hover:text-[#0B3D2E]'
+                      }`}
+                    >
+                      সূরা
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setProgressScope('juz')}
+                      aria-pressed={progressScope === 'juz'}
+                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        progressScope === 'juz'
+                          ? 'bg-[#0B3D2E] text-white'
+                          : 'text-[#476357] hover:text-[#0B3D2E]'
+                      }`}
+                    >
+                      পারা
+                    </button>
+                  </div>
+
+                  <span className="text-sm font-bold text-[#0B3D2E] tabular-nums min-w-[3ch] text-right">
+                    {toBnDigits(activeProgress.percent)}%
+                  </span>
+                </div>
+              </div>
+
+              <div
+                className="w-full h-3 rounded-full bg-[#EAF1ED] overflow-hidden"
+                role="progressbar"
+                aria-valuenow={activeProgress.percent}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-label={`${activeScopeTitle} সম্পন্ন হওয়ার অগ্রগতি`}
+              >
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    activeProgress.percent >= 100 ? 'bg-[#15803D]' : 'bg-[#0B3D2E]'
+                  }`}
+                  style={{ width: `${activeProgress.percent}%` }}
+                />
+              </div>
+
+              <p className="text-[11px] text-[#556E63] leading-relaxed tabular-nums">
+                {activeSabakForScope ? (
+                  <>
+                    সর্বশেষ সবক: {activeSabakForScope.surahNameBn} (
+                    {toBnDigits(activeSabakForScope.ayahFrom)}–
+                    {toBnDigits(activeSabakForScope.ayahTo)} আয়াত) ·{' '}
+                    {toBnDigits(activeProgress.completedAyahs)}/
+                    {toBnDigits(activeProgress.totalAyahs)} আয়াত
+                  </>
+                ) : lastOverallSabak ? (
+                  <>
+                    এই {progressScope === 'surah' ? 'সূরায়' : 'পারায়'} এখনো সবক জমা হয়নি ·
+                    সর্বশেষ সবক: {lastOverallSabak.surahNameBn} (
+                    {toBnDigits(lastOverallSabak.ayahFrom)}–
+                    {toBnDigits(lastOverallSabak.ayahTo)} আয়াত)
+                  </>
+                ) : (
+                  <>
+                    এখনো কোনো সবক জমা হয়নি · মোট {toBnDigits(activeProgress.totalAyahs)} আয়াত
+                  </>
+                )}
+              </p>
+            </div>
           </div>
 
-          {/* 3. Big Red Mic Button */}
-          <div className="bg-white rounded-2xl border border-[#DDE7E2] p-5 text-center">
+          {/* 3. Live Typing Box (Top during recording!) + Harakat Mode Toggle + Big Red Mic Button */}
+          <div className="order-4 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5 text-center">
+            {/* Live Surah + Spoken Arabic Display while reciting — rendered directly beneath Mushaf for instant mobile visibility */}
+            {(isRecording || (isEvaluating && Boolean(liveTranscript))) && (
+              <div
+                ref={liveCardRef}
+                aria-live="polite"
+                className="mb-4 rounded-xl bg-[#F4F8F5] border border-[#CAD9D1] overflow-hidden text-left shadow-2xs"
+              >
+                <div className="px-3 py-2 bg-[#E9F2ED] border-b border-[#D4E2DB] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#991B1B]">
+                    <span
+                      className={`w-2 h-2 rounded-full bg-[#C62828] ${
+                        isRecording ? 'animate-pulse' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>{isRecording ? 'লাইভ তিলাওয়াত' : 'যাচাই হচ্ছে...'}</span>
+                  </span>
+                  <span className="font-semibold text-[#0B3D2E] tabular-nums">
+                    {surahMeta.nameBn} ({surahMeta.nameAr}) · আয়াত {toBnDigits(ayahFrom)}–
+                    {toBnDigits(ayahTo)}
+                  </span>
+                </div>
+                <div
+                  ref={liveTranscriptBoxRef}
+                  className="p-3.5 max-h-48 overflow-y-auto"
+                >
+                  {liveConfirmedTranscript || liveInterimTranscript || liveTranscript ? (
+                    <p
+                      dir="rtl"
+                      className="font-quran text-2xl sm:text-[26px] text-right leading-[2.2]"
+                    >
+                      {liveConfirmedTranscript && (
+                        <span className="text-[#0B3D2E]">{liveConfirmedTranscript} </span>
+                      )}
+                      {liveInterimTranscript && (
+                        <span className="text-[#15803D] underline decoration-dotted decoration-[#15803D]/60 underline-offset-8">
+                          {liveInterimTranscript}
+                        </span>
+                      )}
+                      {!liveConfirmedTranscript && !liveInterimTranscript && liveTranscript && (
+                        <span className="text-[#0B3D2E]">{liveTranscript}</span>
+                      )}
+                      {isRecording && (
+                        <span
+                          aria-hidden="true"
+                          className="inline-block w-0.5 h-6 bg-[#C62828] align-middle mr-1 animate-pulse"
+                        />
+                      )}
+                    </p>
+                  ) : (
+                    <p className="text-xs sm:text-sm text-[#4C665B] text-center py-2 leading-relaxed">
+                      {engineMode === 'quran-ai'
+                        ? 'অফলাইন কুরআন AI-এর জন্য অডিও রেকর্ড হচ্ছে — থামানোর পর তিলাওয়াত যাচাই হবে।'
+                        : liveCaptureMode === 'recorder'
+                          ? 'অডিও রেকর্ড হচ্ছে (এই ব্রাউজারে তাৎক্ষণিক লাইভ লেখা সাপোর্ট করছে না; থামানোর পর যাচাই হবে)। লাইভ লেখা পেতে Google Chrome ব্যবহার করুন অথবা কুরআন AI (অফলাইন) মোড বেছে নিন।'
+                          : liveCaptureMode === 'whisper'
+                            ? 'শুনছি... কথা বলার ~১–২ সেকেন্ড পর থেকেই আরবি লেখা এখানে উঠতে থাকবে।'
+                            : 'শুনছি... আপনি যা বলছেন তা লাইভ এখানে আরবিতে লেখা উঠবে।'}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Compact Dual-Mode Verification Engine Toggle */}
+            {!isRecording && (
+              <div className="mb-4 p-3.5 rounded-xl bg-[#F4F8F5] border border-[#D4E2DB] text-left space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-xs font-bold text-[#0B3D2E]">
+                    <Cpu className="w-3.5 h-3.5 shrink-0" />
+                    <span>যাচাই মোড বেছে নিন</span>
+                  </span>
+                  {engineMode === 'quran-ai' && quranAiStatus === 'ready' && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803D] bg-[#EAF7EF] border border-[#BBF7D0] px-2 py-0.5 rounded-md">
+                      <CheckCircle2 className="w-3 h-3 shrink-0" />
+                      <span>কুরআন AI প্রস্তুত (অফলাইন)</span>
+                    </span>
+                  )}
+                </div>
+
+                <div
+                  className="grid grid-cols-2 gap-2"
+                  role="radiogroup"
+                  aria-label="তিলাওয়াত যাচাই মোড"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={engineMode === 'fast'}
+                    disabled={isRecording || isEvaluating}
+                    onClick={() => handleSelectEngineMode('fast')}
+                    className={`min-h-[54px] px-2.5 py-2 rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-60 ${
+                      engineMode === 'fast'
+                        ? 'bg-[#0B3D2E] text-white border-[#0B3D2E] shadow-xs'
+                        : 'bg-white text-[#17352A] border-[#C9D8D0] hover:bg-[#EDF4F0]'
+                    }`}
+                  >
+                    <span className="block text-xs sm:text-sm font-bold leading-tight">
+                      দ্রুত মোড
+                    </span>
+                    <span
+                      className={`block text-[11px] mt-0.5 leading-tight ${
+                        engineMode === 'fast' ? 'text-[#E8D7A8]' : 'text-[#556E63]'
+                      }`}
+                    >
+                      তাৎক্ষণিক · ০ MB ডাউনলোড
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={engineMode === 'quran-ai'}
+                    disabled={isRecording || isEvaluating}
+                    onClick={() => handleSelectEngineMode('quran-ai')}
+                    className={`min-h-[54px] px-2.5 py-2 rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-60 ${
+                      engineMode === 'quran-ai'
+                        ? 'bg-[#0B3D2E] text-white border-[#0B3D2E] shadow-xs'
+                        : 'bg-white text-[#17352A] border-[#C9D8D0] hover:bg-[#EDF4F0]'
+                    }`}
+                  >
+                    <span className="block text-xs sm:text-sm font-bold leading-tight">
+                      কুরআন AI (অফলাইন)
+                    </span>
+                    <span
+                      className={`block text-[11px] mt-0.5 leading-tight ${
+                        engineMode === 'quran-ai' ? 'text-[#E8D7A8]' : 'text-[#556E63]'
+                      }`}
+                    >
+                      সকল ব্রাউজার · হরকত ও অফলাইন
+                    </span>
+                  </button>
+                </div>
+
+                {engineMode === 'quran-ai' && quranAiStatus === 'idle' && (
+                  <div className="pt-1 space-y-2">
+                    <p className="text-[11px] text-[#4C665B] leading-relaxed">
+                      একবার ডাউনলোড করলে পরবর্তীতে ইন্টারনেট ছাড়াই যেকোনো ব্রাউজারে (Chrome,
+                      Firefox, Safari) কুরআন তিলাওয়াত যাচাই করা যাবে।
+                    </p>
+                    <button
+                      type="button"
+                      disabled={isRecording || isEvaluating}
+                      onClick={handleDownloadQuranAi}
+                      className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      <Download className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {quranAiPreviouslyCached
+                          ? 'কুরআন AI চালু করুন (ক্যাশকৃত)'
+                          : 'কুরআন AI ডাউনলোড করুন (~১০০ MB)'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                {engineMode === 'quran-ai' && quranAiStatus === 'loading' && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center justify-between text-xs font-semibold text-[#0B3D2E] tabular-nums">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span>কুরআন AI লোড হচ্ছে... {toBnDigits(quranAiProgress.progress)}%</span>
+                      </span>
+                    </div>
+                    <div
+                      className="w-full h-2 rounded-full bg-[#DCE7E1] overflow-hidden"
+                      role="progressbar"
+                      aria-valuenow={quranAiProgress.progress}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label="কুরআন AI ডাউনলোড অগ্রগতি"
+                    >
+                      <div
+                        className="h-full rounded-full bg-[#C99A3B] transition-all duration-200"
+                        style={{ width: `${Math.max(4, quranAiProgress.progress)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {engineMode === 'quran-ai' && quranAiStatus === 'error' && (
+                  <div className="p-2.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] space-y-2">
+                    <p className="text-xs text-[#991B1B] font-medium">
+                      {quranAiError || 'কুরআন AI লোড করা যায়নি।'}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={handleDownloadQuranAi}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#0B3D2E] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        আবার চেষ্টা করুন
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectEngineMode('fast')}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[#C6D5CD] bg-white hover:bg-[#EEF4F0] text-[#17352A] text-xs font-semibold cursor-pointer"
+                      >
+                        দ্রুত মোডে ফিরে যান
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {lowMemoryDevice && engineMode === 'quran-ai' && quranAiStatus !== 'ready' && (
+                  <p className="text-[11px] text-[#9A5B13]">
+                    কম RAM-এর ফোনে ধীর মনে হলে দ্রুত মোড ব্যবহার করুন।
+                  </p>
+                )}
+              </div>
+            )}
+
             <div className="relative inline-flex items-center justify-center">
               {isRecording && (
                 <span
@@ -1130,24 +2602,24 @@ export function StudentView({
                 type="button"
                 disabled={loadingSurah || surahError || isEvaluating}
                 onClick={isRecording ? stopRecitation : startRecitation}
-                className={`relative z-10 w-24 h-24 sm:w-28 sm:h-28 rounded-full flex flex-col items-center justify-center text-white font-bold shadow-md transition-transform active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
+                className={`relative z-10 rounded-full flex flex-col items-center justify-center text-white font-bold shadow-md transition-transform active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
                   isRecording
-                    ? 'bg-[#991B1B] ring-4 ring-[#FCA5A5]'
-                    : 'bg-[#C62828] hover:bg-[#B71C1C]'
+                    ? 'w-16 h-16 sm:w-24 sm:h-24 bg-[#991B1B] ring-4 ring-[#FCA5A5]'
+                    : 'w-24 h-24 sm:w-28 sm:h-28 bg-[#C62828] hover:bg-[#B71C1C]'
                 }`}
                 aria-label={isRecording ? 'তিলাওয়াত থামান' : 'তিলাওয়াত শুরু করো'}
               >
                 {isEvaluating ? (
-                  <Loader2 className="w-9 h-9 animate-spin" />
+                  <Loader2 className="w-8 h-8 sm:w-9 sm:h-9 animate-spin" />
                 ) : isRecording ? (
-                  <Square className="w-8 h-8 fill-white" />
+                  <Square className="w-6 h-6 sm:w-8 sm:h-8 fill-white" />
                 ) : (
                   <Mic className="w-10 h-10" />
                 )}
               </button>
             </div>
 
-            <div className="mt-3.5">
+            <div className="mt-3">
               <button
                 type="button"
                 disabled={loadingSurah || surahError || isEvaluating}
@@ -1155,7 +2627,7 @@ export function StudentView({
                 className="w-full min-h-[48px] px-4 py-2.5 rounded-xl font-bold text-base sm:text-lg text-white bg-[#C62828] hover:bg-[#B71C1C] active:scale-[0.99] transition-all disabled:opacity-50 cursor-pointer"
               >
                 {isEvaluating
-                  ? 'তিলাওয়াত যাচাই করা হচ্ছে...'
+                  ? evaluatingStageBn || 'তিলাওয়াত যাচাই করা হচ্ছে...'
                   : isRecording
                     ? `তিলাওয়াত থামান (${formattedTimer})`
                     : 'তিলাওয়াত শুরু করো'}
@@ -1180,24 +2652,25 @@ export function StudentView({
               </div>
             )}
 
-            {/* Live transcript preview while speaking */}
-            {isRecording && liveTranscript && (
-              <div
-                dir="rtl"
-                className="mt-3 p-3 rounded-xl bg-[#F4F8F5] border border-[#DDE7E2] font-quran text-xl text-[#0B3D2E] text-right leading-loose"
-              >
-                {liveTranscript}
-              </div>
-            )}
-
             {/* Error state */}
             {errorMsg && (
               <div
                 role="alert"
-                className="mt-3 p-3 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] text-xs sm:text-sm flex items-start gap-2 text-left"
+                className="mt-3 p-3 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] text-xs sm:text-sm space-y-2 text-left"
               >
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{errorMsg}</span>
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{errorMsg}</span>
+                </div>
+                {engineMode === 'quran-ai' && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectEngineMode('fast')}
+                    className="min-h-[36px] px-3 py-1 rounded-lg border border-[#FCA5A5] bg-white hover:bg-[#FEF2F2] text-[#991B1B] text-xs font-semibold cursor-pointer"
+                  >
+                    দ্রুত মোডে ফিরে যান
+                  </button>
+                )}
               </div>
             )}
 
@@ -1238,21 +2711,22 @@ export function StudentView({
           </div>
         </div>
 
-        {/* Right/Bottom Column: Authentic Uthmani Mushaf Display + Evaluation Result */}
-        <div className="lg:col-span-7 space-y-5">
+        {/* Right Column on Desktop (contents on mobile for seamless card ordering) */}
+        <div className="contents lg:block lg:col-span-7 lg:space-y-5">
           {/* Verified Uthmani Quran Text Card */}
           <section
             aria-label="পবিত্র কুরআনের আয়াত"
-            className="bg-white rounded-2xl border border-[#DDE7E2] shadow-xs overflow-hidden"
+            className="order-3 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] shadow-xs overflow-hidden"
           >
-            {/* Surah Header */}
-            <div className="px-4 sm:px-6 py-4 bg-[#0B3D2E] text-white islamic-pattern-subtle border-b border-[#C99A3B]/45 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p className="text-xs text-[#E8D7A8]">
-                  পারা {toBnDigits(selectedPara)} · {SABAK_TYPE_LABELS[sabakType].label} · আয়াত{' '}
+            {/* Surah Header + Script Style / Font Size / Hifz Toggle Controls */}
+            <div className="px-4 sm:px-6 py-3.5 sm:py-4 bg-[#0B3D2E] text-white islamic-pattern-subtle border-b border-[#C99A3B]/45 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
+              <div className="min-w-0">
+                <p className="text-[11px] sm:text-xs text-[#E8D7A8]">
+                  পারা {toBnDigits(selectedPara)}
+                  {!isKhatamMode && ` · ${SABAK_TYPE_LABELS[sabakType].label}`} · আয়াত{' '}
                   {toBnDigits(ayahFrom)}–{toBnDigits(ayahTo)}
                 </p>
-                <h2 className="text-lg sm:text-xl font-bold text-white mt-0.5 flex items-center gap-2.5">
+                <h2 className="text-base sm:text-xl font-bold text-white mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                   <span>{surahMeta.nameBn}</span>
                   <span className="font-quran text-xl sm:text-2xl text-[#E8C56E] font-normal">
                     {surahMeta.nameAr}
@@ -1260,27 +2734,95 @@ export function StudentView({
                 </h2>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setHideTextForHifz((h) => !h)}
-                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/20 text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-              >
-                {hideTextForHifz ? (
-                  <>
-                    <Eye className="w-4 h-4" />
-                    <span>আয়াত দেখুন</span>
-                  </>
-                ) : (
-                  <>
-                    <EyeOff className="w-4 h-4" />
-                    <span>মুখস্থ পরীক্ষা</span>
-                  </>
-                )}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {/* Script Style Toggle: উসমানী vs নূরানী ধাঁচ */}
+                <div
+                  className="inline-flex items-center rounded-xl bg-white/10 border border-white/20 p-0.5"
+                  role="group"
+                  aria-label="কুরআনের ফন্ট ধাঁচ"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={scriptStyle === 'uthmani'}
+                    onClick={() => handleScriptStyleChange('uthmani')}
+                    className={`min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      scriptStyle === 'uthmani'
+                        ? 'bg-[#C99A3B] text-[#0B3D2E]'
+                        : 'text-white/85 hover:text-white'
+                    }`}
+                  >
+                    উসমানী
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={scriptStyle === 'nurani'}
+                    onClick={() => handleScriptStyleChange('nurani')}
+                    className={`min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      scriptStyle === 'nurani'
+                        ? 'bg-[#C99A3B] text-[#0B3D2E]'
+                        : 'text-white/85 hover:text-white'
+                    }`}
+                  >
+                    নূরানী ধাঁচ
+                  </button>
+                </div>
+
+                {/* Arabic Font Size Controls (অ- / অ+) */}
+                <div
+                  className="inline-flex items-center rounded-xl bg-white/10 border border-white/20 p-0.5"
+                  role="group"
+                  aria-label="আরবি লেখার আকার"
+                >
+                  <button
+                    type="button"
+                    disabled={arabicFontStep <= 0}
+                    onClick={() => handleFontStepChange(-1)}
+                    aria-label="আরবি ফন্ট ছোট করুন"
+                    title="আরবি লেখা ছোট করুন"
+                    className="min-h-[34px] min-w-[34px] px-2 rounded-lg text-xs font-bold text-white hover:bg-white/15 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    অ-
+                  </button>
+                  <button
+                    type="button"
+                    disabled={arabicFontStep >= ARABIC_FONT_SIZE_CLASSES.length - 1}
+                    onClick={() => handleFontStepChange(1)}
+                    aria-label="আরবি ফন্ট বড় করুন"
+                    title="আরবি লেখা বড় করুন"
+                    className="min-h-[34px] min-w-[34px] px-2 rounded-lg text-xs font-bold text-white hover:bg-white/15 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    অ+
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHideTextForHifz((h) => {
+                      const next = !h;
+                      if (next) stopMushafAudio();
+                      return next;
+                    });
+                  }}
+                  className="min-h-[38px] sm:min-h-[38px] px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/20 text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {hideTextForHifz ? (
+                    <>
+                      <Eye className="w-4 h-4" />
+                      <span>আয়াত দেখুন</span>
+                    </>
+                  ) : (
+                    <>
+                      <EyeOff className="w-4 h-4" />
+                      <span>মুখস্থ পরীক্ষা</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
 
             {/* Ayah List */}
-            <div className="p-4 sm:p-6">
+            <div className="p-3.5 sm:p-6">
               {loadingSurah ? (
                 <div className="py-12 flex flex-col items-center justify-center text-[#4C665B] gap-2">
                   <Loader2 className="w-6 h-6 animate-spin text-[#0B3D2E]" />
@@ -1305,93 +2847,238 @@ export function StudentView({
                   </p>
                 </div>
               ) : (
-                <div className="space-y-4">
+                <div className="space-y-3.5 sm:space-y-4">
+                  {mushafAudioError && (
+                    <div
+                      role="alert"
+                      className="p-2.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] text-xs font-medium flex items-center gap-2"
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>{mushafAudioError}</span>
+                    </div>
+                  )}
+
                   {/* Show Bismillah when starting at Ayah 1 (except Surah 1 where Ayah 1 is Bismillah, and Surah 9) */}
                   {ayahFrom === 1 && selectedSurahId !== 1 && selectedSurahId !== 9 && (
                     <div
                       dir="rtl"
-                      className="font-quran text-2xl sm:text-3xl text-center text-[#0B3D2E] pb-3 border-b border-[#EDF3EF]"
+                      className={`${scriptStyle === 'nurani' ? 'font-quran-nurani' : 'font-quran'} text-2xl sm:text-3xl text-center text-[#0B3D2E] pb-3 border-b border-[#EDF3EF]`}
                     >
                       {BISMILLAH_UTHMANI}
                     </div>
                   )}
 
                   <div className="divide-y divide-[#EEF3F0]">
-                    {displayedAyahs.map((ayah) => (
-                      <div key={ayah.number} className="py-3.5 first:pt-1 last:pb-1">
-                        <div className="flex items-start justify-between gap-3">
-                          <span className="text-xs font-semibold text-[#7A8F86] pt-2 shrink-0 tabular-nums">
-                            {toBnDigits(ayah.number)}
-                          </span>
-                          <p
-                            dir="rtl"
-                            className="font-quran text-2xl sm:text-[32px] leading-[2.45] text-[#0E241C] text-right flex-1"
-                          >
-                            {ayah.text}{' '}
-                            <span className="text-[#B88A2E] text-xl sm:text-2xl select-none">
-                              ﴿{toArabicDigits(ayah.number)}﴾
-                            </span>
-                          </p>
+                    {displayedAyahs.map((ayah) => {
+                      const isThisPlaying = playingMushafAyah === ayah.number;
+                      const isThisLoading = loadingMushafAyah === ayah.number;
+                      const fontClass =
+                        scriptStyle === 'nurani' ? 'font-quran-nurani' : 'font-quran';
+                      const fontSizeClass =
+                        ARABIC_FONT_SIZE_CLASSES[arabicFontStep] ?? ARABIC_FONT_SIZE_CLASSES[1];
+
+                      return (
+                        <div key={ayah.number} className="py-3 sm:py-3.5 first:pt-1 last:pb-1">
+                          <div className="flex items-start justify-between gap-2.5 sm:gap-3">
+                            <div className="flex flex-col items-start gap-1.5 pt-1.5 shrink-0">
+                              <span className="text-[11px] sm:text-xs font-semibold text-[#7A8F86] tabular-nums">
+                                {toBnDigits(ayah.number)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleMushafAyahAudio(ayah.number)}
+                                aria-label={
+                                  isThisPlaying
+                                    ? `আয়াত ${toBnDigits(ayah.number)} থামান`
+                                    : `আয়াত ${toBnDigits(ayah.number)} শুনুন`
+                                }
+                                className={`min-h-[34px] sm:min-h-[32px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+                                  isThisPlaying
+                                    ? 'bg-[#0B3D2E] text-white border-[#0B3D2E]'
+                                    : isThisLoading
+                                      ? 'bg-[#F4F8F5] text-[#0B3D2E] border-[#CAD9D1]'
+                                      : 'bg-[#F7FAF8] hover:bg-[#E7F0EB] text-[#0B3D2E] border-[#CAD9D1]'
+                                }`}
+                              >
+                                {isThisLoading ? (
+                                  <>
+                                    <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                                    <span>লোড...</span>
+                                  </>
+                                ) : isThisPlaying ? (
+                                  <>
+                                    <Square className="w-2.5 h-2.5 fill-current shrink-0" />
+                                    <span>থামান</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Play className="w-2.5 h-2.5 fill-current shrink-0" />
+                                    <span>শুনুন</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+
+                            <p
+                              dir="rtl"
+                              className={`${fontClass} ${fontSizeClass} text-[#0E241C] text-right flex-1 min-w-0`}
+                            >
+                              {ayah.text}{' '}
+                              <span className="text-[#B88A2E] text-[0.82em] select-none">
+                                ﴿{toArabicDigits(ayah.number)}﴾
+                              </span>
+                            </p>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
             </div>
+            {/* One-Click Save & Advance Bar in Personal Khatam Mode */}
+            {isKhatamMode && !loadingSurah && !surahError && displayedAyahs.length > 0 && (
+              <div className="px-3.5 sm:px-6 py-3 bg-[#F4F8F5] border-t border-[#DDE7E2] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
+                <p className="text-xs text-[#476357] tabular-nums">
+                  পড়া শেষ হলে সেভ করে পরের আয়াত লোড করুন ({surahMeta.nameBn}{' '}
+                  {toBnDigits(ayahFrom)}–{toBnDigits(ayahTo)})
+                </p>
+                <button
+                  type="button"
+                  onClick={handleCompleteKhatamChunk}
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-[40px] px-4 py-2 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0 shadow-xs"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>পড়া হয়েছে · সেভ ও পরবর্তী অংশ</span>
+                </button>
+              </div>
+            )}
           </section>
 
           {/* Instant Evaluation Result Card */}
           {evaluation && (
-            <RecitationResultCard
-              evaluation={evaluation}
-              submitted={submitted}
-              onRetry={handleRetry}
-              onSubmit={handleSubmitSabak}
-            />
+            <div className="order-5 lg:order-none">
+              <RecitationResultCard
+                surahId={selectedSurahId}
+                surahNameBn={surahMeta.nameBn}
+                ayahFrom={ayahFrom}
+                ayahTo={ayahTo}
+                studentName={isKhatamMode ? khatamState?.readerName || undefined : activeStudent?.name}
+                madrasaName={madrasaName}
+                sabakTypeLabel={!isKhatamMode ? SABAK_TYPE_LABELS[sabakType].label : undefined}
+                evaluation={evaluation}
+                submitted={submitted}
+                onRetry={handleRetry}
+                onSubmit={handleSubmitSabak}
+                submitButtonLabel={isKhatamMode ? 'খতম অগ্রগতিতে সেভ করুন' : 'সবক জমা দাও'}
+                submittedButtonLabel={isKhatamMode ? 'খতম অগ্রগতি সেভ হয়েছে' : 'সবক জমা হয়েছে'}
+              />
+            </div>
           )}
 
-          {/* Recent Sabak Register Entries for Active Student */}
-          {studentRecentRecords.length > 0 && (
-            <section className="bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5">
+          {/* Weekly Progress Chart (Recharts) */}
+          <div className="order-6 lg:order-none">
+            <WeeklyProgressChart
+              records={isKhatamMode ? khatamChartRecords : records}
+              studentId={isKhatamMode ? 'khatam-self' : activeStudent?.id}
+              studentName={
+                isKhatamMode ? khatamState?.readerName || undefined : activeStudent?.name
+              }
+            />
+          </div>
+
+          {/* Recent History: Personal Khatam Logs OR Active Student Sabak Register */}
+          {isKhatamMode && khatamState && khatamState.history.length > 0 ? (
+            <section className="order-7 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5">
               <div className="flex items-center justify-between mb-3">
                 <h3 className="text-sm font-bold text-[#0B3D2E]">
-                  {activeStudent?.name}-এর সাম্প্রতিক সবক রেজিস্টার
+                  সাম্প্রতিক খতম তিলাওয়াত ইতিহাস
                 </h3>
                 <span className="text-xs text-[#556E63] tabular-nums">
-                  সর্বশেষ {toBnDigits(studentRecentRecords.length)}টি
+                  সর্বশেষ {toBnDigits(Math.min(5, khatamState.history.length))}টি
                 </span>
               </div>
               <div className="divide-y divide-[#EEF3F0]">
-                {studentRecentRecords.map((rec) => (
+                {khatamState.history.slice(0, 5).map((entry) => (
                   <div
-                    key={rec.id}
+                    key={entry.id}
                     className="py-2.5 flex items-center justify-between gap-3 text-sm"
                   >
                     <div className="min-w-0">
                       <p className="font-semibold text-[#11261E] truncate">
-                        {rec.surahNameBn} ({toBnDigits(rec.ayahFrom)}–{toBnDigits(rec.ayahTo)} আয়াত)
+                        {entry.surahNameBn} ({toBnDigits(entry.ayahFrom)}–
+                        {toBnDigits(entry.ayahTo)} আয়াত)
                       </p>
-                      <p className="text-xs text-[#556E63]">
-                        {formatBnDate(rec.date)} · {SABAK_TYPE_LABELS[rec.sabakType].label} · ভুল{' '}
-                        {toBnDigits(rec.mistakesCount)}টি
+                      <p className="text-xs text-[#556E63] tabular-nums">
+                        {formatBnDate(entry.date)} · পারা {toBnDigits(entry.para)} ·{' '}
+                        {toBnDigits(entry.ayahCount)} আয়াত
+                        {entry.source === 'manual' ? ' · ম্যানুয়াল আপডেট' : ''}
                       </p>
                     </div>
-                    <div
-                      className={`font-bold text-base tabular-nums shrink-0 ${
-                        rec.score < 70
-                          ? 'text-[#C62828]'
-                          : rec.score >= 85
-                            ? 'text-[#15803D]'
-                            : 'text-[#B88A2E]'
-                      }`}
-                    >
-                      {toBnDigits(rec.score)}/১০০
-                    </div>
+                    {typeof entry.score === 'number' ? (
+                      <div
+                        className={`font-bold text-base tabular-nums shrink-0 ${
+                          entry.score < 70
+                            ? 'text-[#C62828]'
+                            : entry.score >= 85
+                              ? 'text-[#15803D]'
+                              : 'text-[#B88A2E]'
+                        }`}
+                      >
+                        {toBnDigits(entry.score)}/১০০
+                      </div>
+                    ) : (
+                      <span className="text-xs font-semibold text-[#15803D] shrink-0">
+                        সম্পন্ন
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>
             </section>
+          ) : (
+            !isKhatamMode &&
+            studentRecentRecords.length > 0 && (
+              <section className="order-7 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5">
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-sm font-bold text-[#0B3D2E]">
+                    {activeStudent?.name}-এর সাম্প্রতিক সবক রেজিস্টার
+                  </h3>
+                  <span className="text-xs text-[#556E63] tabular-nums">
+                    সর্বশেষ {toBnDigits(studentRecentRecords.length)}টি
+                  </span>
+                </div>
+                <div className="divide-y divide-[#EEF3F0]">
+                  {studentRecentRecords.map((rec) => (
+                    <div
+                      key={rec.id}
+                      className="py-2.5 flex items-center justify-between gap-3 text-sm"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-[#11261E] truncate">
+                          {rec.surahNameBn} ({toBnDigits(rec.ayahFrom)}–{toBnDigits(rec.ayahTo)} আয়াত)
+                        </p>
+                        <p className="text-xs text-[#556E63]">
+                          {formatBnDate(rec.date)} · {SABAK_TYPE_LABELS[rec.sabakType].label} · ভুল{' '}
+                          {toBnDigits(rec.mistakesCount)}টি
+                        </p>
+                      </div>
+                      <div
+                        className={`font-bold text-base tabular-nums shrink-0 ${
+                          rec.score < 70
+                            ? 'text-[#C62828]'
+                            : rec.score >= 85
+                              ? 'text-[#15803D]'
+                              : 'text-[#B88A2E]'
+                        }`}
+                      >
+                        {toBnDigits(rec.score)}/১০০
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )
           )}
         </div>
       </div>
