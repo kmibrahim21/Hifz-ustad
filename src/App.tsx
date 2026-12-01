@@ -8,6 +8,7 @@ import {
   type User,
 } from 'firebase/auth';
 import { AlertCircle, X } from 'lucide-react';
+import { AuthRoleModal, type AuthModalStep } from './components/AuthRoleModal';
 import {
   Header,
   MobileBottomNav,
@@ -25,6 +26,7 @@ import {
 import {
   fetchUserCloudData,
   formatFirebaseAuthErrorBn,
+  isProfileSetupComplete,
   saveUserCloudData,
   type UserCloudData,
 } from './services/cloudSyncService';
@@ -45,6 +47,7 @@ import {
   saveStudents,
 } from './services/storageService';
 import type {
+  AccountType,
   KhatamGoalMode,
   KhatamSessionLog,
   MadrasaSettings,
@@ -53,6 +56,14 @@ import type {
   Student,
 } from './types/hifz';
 import { getLocalDateKey } from './utils/bangla';
+
+const PENDING_LOGIN_ROLE_KEY = 'hifz_ustad_pending_role_v1';
+
+interface ProfileState {
+  accountType: AccountType;
+  fullName: string;
+  institutionName: string;
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>(() => loadSavedAppTab());
@@ -67,7 +78,7 @@ export default function App() {
     loadPersonalKhatam(),
   );
 
-  // Optional Firebase Auth & Cloud Sync state
+  // Firebase Auth, Role & Cloud Profile state
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>('idle');
@@ -77,12 +88,28 @@ export default function App() {
     text: string;
   } | null>(null);
 
+  const [profileState, setProfileState] = useState<ProfileState>({
+    accountType: 'personal',
+    fullName: '',
+    institutionName: '',
+  });
+
+  // Role Selection / Onboarding / Edit Profile Modal state
+  const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
+  const [authModalStep, setAuthModalStep] = useState<AuthModalStep>('role-select');
+  const [authModalInitialRole, setAuthModalInitialRole] = useState<AccountType>('personal');
+  const [authModalPrompt, setAuthModalPrompt] = useState<string | null>(null);
+  const [savingProfile, setSavingProfile] = useState<boolean>(false);
+  const [authModalError, setAuthModalError] = useState<string | null>(null);
+
   const hydratedUidRef = useRef<string | null>(null);
   const suppressNextAutoSaveRef = useRef<boolean>(false);
   const debounceTimerRef = useRef<number | null>(null);
   const lastLoginAtRef = useRef<string>(new Date().toISOString());
+  const pendingRoleRef = useRef<AccountType>('personal');
 
   const latestWorkspaceRef = useRef({
+    profileState,
     settings,
     students,
     records,
@@ -90,6 +117,7 @@ export default function App() {
     khatamState,
   });
   latestWorkspaceRef.current = {
+    profileState,
     settings,
     students,
     records,
@@ -97,27 +125,68 @@ export default function App() {
     khatamState,
   };
 
+  const isLoggedIn = Boolean(authUser);
+
+  // Strict role-based tab isolation
+  const effectiveTab: AppTab = (() => {
+    if (isLoggedIn) {
+      if (profileState.accountType === 'personal') {
+        return activeTab === 'khatam' ? 'khatam' : 'student';
+      }
+      return activeTab === 'teacher' ? 'teacher' : 'student';
+    }
+    return activeTab === 'teacher' ? 'teacher' : 'student';
+  })();
+
   const buildCurrentPayload = useCallback(
-    (user: User, updatedAt?: string): UserCloudData => {
+    (
+      user: User,
+      updatedAt?: string,
+      overrides?: {
+        profile?: ProfileState;
+        settings?: MadrasaSettings;
+        khatamState?: PersonalKhatamState;
+      },
+    ): UserCloudData => {
       const nowIso = updatedAt ?? new Date().toISOString();
       const ws = latestWorkspaceRef.current;
+      const prof = overrides?.profile ?? ws.profileState;
       return {
         profile: {
           uid: user.uid,
+          accountType: prof.accountType,
+          fullName: prof.fullName,
+          institutionName: prof.accountType === 'madrasa' ? prof.institutionName : '',
           displayName: user.displayName ?? null,
           email: user.email ?? null,
           photoURL: user.photoURL ?? null,
           lastLoginAt: lastLoginAtRef.current,
           updatedAt: nowIso,
         },
-        settings: ws.settings,
+        settings: overrides?.settings ?? ws.settings,
         students: ws.students,
         records: ws.records,
         activeStudentId: ws.activeStudentId,
-        personalKhatam: ws.khatamState,
+        personalKhatam: overrides?.khatamState ?? ws.khatamState,
       };
     },
     [],
+  );
+
+  const openAuthModal = useCallback((promptMessage?: string) => {
+    setAuthModalError(null);
+    setAuthModalPrompt(promptMessage ?? null);
+    setAuthModalStep('role-select');
+    setAuthModalInitialRole('personal');
+    setAuthModalOpen(true);
+  }, []);
+
+  const handleRequireLogin = useCallback(
+    (reason: string) => {
+      if (!isFirebaseConfigured) return;
+      openAuthModal(reason);
+    },
+    [openAuthModal],
   );
 
   // Mount Firebase redirect check + auth state observer
@@ -146,6 +215,11 @@ export default function App() {
         suppressNextAutoSaveRef.current = false;
         setAuthUser(null);
         setSyncStatus('idle');
+        setProfileState({
+          accountType: 'personal',
+          fullName: '',
+          institutionName: '',
+        });
         return;
       }
 
@@ -156,6 +230,17 @@ export default function App() {
         return;
       }
 
+      let storedPendingRole: AccountType | null = null;
+      try {
+        const rawRole = sessionStorage.getItem(PENDING_LOGIN_ROLE_KEY);
+        if (rawRole === 'personal' || rawRole === 'madrasa') {
+          storedPendingRole = rawRole;
+        }
+        sessionStorage.removeItem(PENDING_LOGIN_ROLE_KEY);
+      } catch {
+        // ignore storage access issues
+      }
+
       setSyncStatus('syncing');
       void (async () => {
         try {
@@ -163,7 +248,6 @@ export default function App() {
           if (cancelled) return;
 
           if (cloudData) {
-            // Existing cloud account -> load cloud data into app state & localStorage
             suppressNextAutoSaveRef.current = true;
             saveSettings(cloudData.settings);
             saveStudents(cloudData.students);
@@ -173,26 +257,53 @@ export default function App() {
             setStudents(cloudData.students);
             setRecords(cloudData.records);
             setActiveStudentId(cloudData.activeStudentId);
+
             if (cloudData.personalKhatam) {
               savePersonalKhatam(cloudData.personalKhatam);
               setKhatamState(cloudData.personalKhatam);
             }
+
+            const hydratedProfile: ProfileState = {
+              accountType: cloudData.profile.accountType,
+              fullName: cloudData.profile.fullName,
+              institutionName: cloudData.profile.institutionName,
+            };
+            setProfileState(hydratedProfile);
+
             hydratedUidRef.current = nextUser.uid;
             setSyncStatus('synced');
             setLastSyncedAt(cloudData.profile.updatedAt || new Date().toISOString());
+
+            if (!isProfileSetupComplete(cloudData.profile)) {
+              const onboardingRole = storedPendingRole ?? cloudData.profile.accountType;
+              setAuthModalInitialRole(onboardingRole);
+              setAuthModalStep('onboarding');
+              setAuthModalPrompt(null);
+              setAuthModalError(null);
+              setAuthModalOpen(true);
+            } else {
+              setAuthModalOpen(false);
+            }
           } else {
-            // First-time cloud login -> upload current local workspace so nothing is lost
-            const nowIso = new Date().toISOString();
-            const payload = buildCurrentPayload(nextUser, nowIso);
-            await saveUserCloudData(nextUser.uid, payload);
-            if (cancelled) return;
+            // Brand-new account -> open 1-step onboarding modal with chosen role
+            const chosenRole = storedPendingRole ?? pendingRoleRef.current ?? 'personal';
+            const initialProfile: ProfileState = {
+              accountType: chosenRole,
+              fullName: nextUser.displayName?.trim() || '',
+              institutionName: '',
+            };
+            suppressNextAutoSaveRef.current = true;
+            setProfileState(initialProfile);
             hydratedUidRef.current = nextUser.uid;
-            setSyncStatus('synced');
-            setLastSyncedAt(nowIso);
+            setSyncStatus('idle');
+            setAuthModalInitialRole(chosenRole);
+            setAuthModalStep('onboarding');
+            setAuthModalPrompt(null);
+            setAuthModalError(null);
+            setAuthModalOpen(true);
           }
         } catch (error) {
           if (cancelled) return;
-          // Allow future edits/manual sync without crashing; keep local data untouched
           hydratedUidRef.current = nextUser.uid;
           setSyncStatus('error');
           setCloudNotice({
@@ -250,6 +361,7 @@ export default function App() {
     };
   }, [
     authUser,
+    profileState,
     settings,
     students,
     records,
@@ -258,9 +370,16 @@ export default function App() {
     buildCurrentPayload,
   ]);
 
-  const handleGoogleLogin = useCallback(async () => {
+  const handleSelectRoleAndLogin = useCallback(async (role: AccountType) => {
     if (!isFirebaseConfigured || !auth || !googleProvider) return;
+    pendingRoleRef.current = role;
+    try {
+      sessionStorage.setItem(PENDING_LOGIN_ROLE_KEY, role);
+    } catch {
+      // ignore storage access issues
+    }
     setCloudNotice(null);
+    setAuthModalError(null);
     setAuthLoading(true);
     try {
       await signInWithPopup(auth, googleProvider);
@@ -274,21 +393,110 @@ export default function App() {
           await signInWithRedirect(auth, googleProvider);
           return;
         } catch (redirectError) {
-          setCloudNotice({
-            type: 'error',
-            text: formatFirebaseAuthErrorBn(redirectError),
-          });
+          setAuthModalError(formatFirebaseAuthErrorBn(redirectError));
         }
       } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
-        setCloudNotice({
-          type: 'error',
-          text: formatFirebaseAuthErrorBn(error),
-        });
+        setAuthModalError(formatFirebaseAuthErrorBn(error));
       }
     } finally {
       setAuthLoading(false);
     }
   }, []);
+
+  const handleSaveProfile = useCallback(
+    async (data: { accountType: AccountType; fullName: string; institutionName: string }) => {
+      if (!authUser) return;
+      setSavingProfile(true);
+      setAuthModalError(null);
+
+      const nextProfile: ProfileState = {
+        accountType: data.accountType,
+        fullName: data.fullName.trim(),
+        institutionName: data.accountType === 'madrasa' ? data.institutionName.trim() : '',
+      };
+
+      let nextSettings = latestWorkspaceRef.current.settings;
+      let nextKhatam = latestWorkspaceRef.current.khatamState;
+
+      if (nextProfile.accountType === 'madrasa') {
+        nextSettings = {
+          ...nextSettings,
+          madrasaName: nextProfile.institutionName,
+          teacherName: nextProfile.fullName,
+        };
+        saveSettings(nextSettings);
+        setSettings(nextSettings);
+        if (activeTab === 'khatam') {
+          setActiveTab('student');
+          saveAppTab('student');
+        }
+      } else {
+        nextKhatam = {
+          ...nextKhatam,
+          readerName: nextProfile.fullName,
+          updatedAt: new Date().toISOString(),
+        };
+        savePersonalKhatam(nextKhatam);
+        setKhatamState(nextKhatam);
+        if (activeTab === 'teacher') {
+          setActiveTab('student');
+          saveAppTab('student');
+        }
+      }
+
+      suppressNextAutoSaveRef.current = true;
+      setProfileState(nextProfile);
+
+      if (debounceTimerRef.current) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+
+      const nowIso = new Date().toISOString();
+      setSyncStatus('syncing');
+      try {
+        const payload = buildCurrentPayload(authUser, nowIso, {
+          profile: nextProfile,
+          settings: nextSettings,
+          khatamState: nextKhatam,
+        });
+        await saveUserCloudData(authUser.uid, payload);
+        hydratedUidRef.current = authUser.uid;
+        setSyncStatus('synced');
+        setLastSyncedAt(nowIso);
+        setAuthModalOpen(false);
+        setAuthModalPrompt(null);
+      } catch (error) {
+        setSyncStatus('error');
+        setAuthModalError(formatFirebaseAuthErrorBn(error));
+      } finally {
+        setSavingProfile(false);
+      }
+    },
+    [authUser, activeTab, buildCurrentPayload],
+  );
+
+  const handleEditProfile = useCallback(() => {
+    setAuthModalError(null);
+    setAuthModalPrompt(null);
+    setAuthModalInitialRole(profileState.accountType);
+    setAuthModalStep('edit-profile');
+    setAuthModalOpen(true);
+  }, [profileState.accountType]);
+
+  const handleSwitchAccountType = useCallback(() => {
+    const targetRole: AccountType =
+      profileState.accountType === 'madrasa' ? 'personal' : 'madrasa';
+    setAuthModalError(null);
+    setAuthModalPrompt(
+      targetRole === 'madrasa'
+        ? 'মাদ্রাসা / উস্তাদ প্যানেল ব্যবহার করতে প্রতিষ্ঠান ও উস্তাদের নাম যুক্ত করুন।'
+        : 'ব্যক্তিগত মোডে যেতে আপনার নাম নিশ্চিত করে সংরক্ষণ করুন।',
+    );
+    setAuthModalInitialRole(targetRole);
+    setAuthModalStep('edit-profile');
+    setAuthModalOpen(true);
+  }, [profileState.accountType]);
 
   const handleLogout = useCallback(async () => {
     if (!auth) return;
@@ -299,6 +507,9 @@ export default function App() {
     try {
       await signOut(auth);
       setCloudNotice(null);
+      setAuthModalOpen(false);
+      setActiveTab('student');
+      saveAppTab('student');
     } catch (error) {
       setCloudNotice({
         type: 'error',
@@ -330,63 +541,97 @@ export default function App() {
     }
   }, [authUser, buildCurrentPayload]);
 
-  const handleTabChange = useCallback((tab: AppTab) => {
-    setActiveTab(tab);
-    saveAppTab(tab);
-  }, []);
+  const handleTabChange = useCallback(
+    (tab: AppTab) => {
+      if (isLoggedIn) {
+        if (profileState.accountType === 'personal' && tab === 'teacher') return;
+        if (profileState.accountType === 'madrasa' && tab === 'khatam') return;
+      } else if (tab === 'khatam') {
+        return;
+      }
+      setActiveTab(tab);
+      saveAppTab(tab);
+    },
+    [isLoggedIn, profileState.accountType],
+  );
 
   const handleSelectStudent = useCallback((id: string) => {
     setActiveStudentId(id);
     saveActiveStudentId(id);
   }, []);
 
-  const handleSaveRecord = useCallback((record: SabakRecord) => {
-    setRecords((prev) => {
-      const next = [record, ...prev];
-      saveSabakRecords(next);
-      return next;
-    });
-  }, []);
-
-  const handleAddStudent = useCallback((data: Omit<Student, 'id' | 'createdAt'>) => {
-    const trimmedName = data.name.trim();
-    const trimmedJamaat = data.jamaat.trim();
-    if (!trimmedName) return;
-
-    const created: Student = {
-      ...data,
-      name: trimmedName,
-      jamaat: trimmedJamaat,
-      id: `st-${Date.now()}`,
-      createdAt: new Date().toISOString(),
-    };
-    setStudents((prev) => {
-      const duplicate = prev.find(
-        (s) => s.name.trim() === trimmedName && s.jamaat.trim() === trimmedJamaat,
-      );
-      if (duplicate) {
-        setActiveStudentId(duplicate.id);
-        saveActiveStudentId(duplicate.id);
-        return prev;
+  const handleSaveRecord = useCallback(
+    (record: SabakRecord) => {
+      if (isFirebaseConfigured && !authUser) {
+        handleRequireLogin('সবক জমা ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+        return;
       }
-      const next = [...prev, created];
-      saveStudents(next);
-      setActiveStudentId(created.id);
-      saveActiveStudentId(created.id);
-      return next;
-    });
-  }, []);
+      setRecords((prev) => {
+        const next = [record, ...prev];
+        saveSabakRecords(next);
+        return next;
+      });
+    },
+    [authUser, handleRequireLogin],
+  );
 
-  const handleUpdateStudent = useCallback((updated: Student) => {
-    setStudents((prev) => {
-      const next = prev.map((s) => (s.id === updated.id ? updated : s));
-      saveStudents(next);
-      return next;
-    });
-  }, []);
+  const handleAddStudent = useCallback(
+    (data: Omit<Student, 'id' | 'createdAt'>) => {
+      if (isFirebaseConfigured && !authUser) {
+        handleRequireLogin('নতুন ছাত্র যুক্ত ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+        return;
+      }
+      const trimmedName = data.name.trim();
+      const trimmedJamaat = data.jamaat.trim();
+      if (!trimmedName) return;
+
+      const created: Student = {
+        ...data,
+        name: trimmedName,
+        jamaat: trimmedJamaat,
+        id: `st-${Date.now()}`,
+        createdAt: new Date().toISOString(),
+      };
+      setStudents((prev) => {
+        const duplicate = prev.find(
+          (s) => s.name.trim() === trimmedName && s.jamaat.trim() === trimmedJamaat,
+        );
+        if (duplicate) {
+          setActiveStudentId(duplicate.id);
+          saveActiveStudentId(duplicate.id);
+          return prev;
+        }
+        const next = [...prev, created];
+        saveStudents(next);
+        setActiveStudentId(created.id);
+        saveActiveStudentId(created.id);
+        return next;
+      });
+    },
+    [authUser, handleRequireLogin],
+  );
+
+  const handleUpdateStudent = useCallback(
+    (updated: Student) => {
+      if (isFirebaseConfigured && !authUser) {
+        handleRequireLogin('ছাত্রের তথ্য পরিবর্তন করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+        return;
+      }
+      setStudents((prev) => {
+        const next = prev.map((s) => (s.id === updated.id ? updated : s));
+        saveStudents(next);
+        return next;
+      });
+    },
+    [authUser, handleRequireLogin],
+  );
 
   const handleDeleteStudent = useCallback(
     (studentId: string) => {
+      if (isFirebaseConfigured && !authUser) {
+        handleRequireLogin('ছাত্রের তালিকা পরিবর্তন করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+        return;
+      }
       const nextStudents = students.filter((s) => s.id !== studentId);
       saveStudents(nextStudents);
       setStudents(nextStudents);
@@ -401,15 +646,19 @@ export default function App() {
         return next;
       });
     },
-    [students, activeStudentId],
+    [authUser, students, activeStudentId, handleRequireLogin],
   );
 
   const handleClearAllData = useCallback(() => {
+    if (isFirebaseConfigured && !authUser) {
+      handleRequireLogin('ডেটা রিসেট করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+      return;
+    }
     clearAllMadrasaData();
     setStudents([]);
     setRecords([]);
     setActiveStudentId('');
-  }, []);
+  }, [authUser, handleRequireLogin]);
 
   const handleRestoreBackup = useCallback(
     (backup: {
@@ -418,6 +667,10 @@ export default function App() {
       settings?: MadrasaSettings;
       personalKhatam?: PersonalKhatamState;
     }) => {
+      if (isFirebaseConfigured && !authUser) {
+        handleRequireLogin('ব্যাকআপ রিস্টোর করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+        return;
+      }
       saveStudents(backup.students);
       saveSabakRecords(backup.records);
       setStudents(backup.students);
@@ -435,21 +688,29 @@ export default function App() {
         setKhatamState(backup.personalKhatam);
       }
     },
-    [],
+    [authUser, handleRequireLogin],
   );
 
-  const handleUpdateSettings = useCallback((next: MadrasaSettings) => {
-    setSettings(next);
-    saveSettings(next);
-  }, []);
-
-  const handleMadrasaNameChange = useCallback((madrasaName: string) => {
-    setSettings((prev) => {
-      const next = { ...prev, madrasaName };
+  const handleUpdateSettings = useCallback(
+    (next: MadrasaSettings) => {
+      if (isFirebaseConfigured && !authUser) {
+        handleRequireLogin(
+          'আপনার নাম বা প্রতিষ্ঠানের নাম যুক্ত ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।',
+        );
+        return;
+      }
+      setSettings(next);
       saveSettings(next);
-      return next;
-    });
-  }, []);
+      if (profileState.accountType === 'madrasa') {
+        setProfileState((prev) => ({
+          ...prev,
+          fullName: next.teacherName.trim() || prev.fullName,
+          institutionName: next.madrasaName.trim(),
+        }));
+      }
+    },
+    [authUser, profileState.accountType, handleRequireLogin],
+  );
 
   const handleStartPractice = useCallback((preset: PracticePreset) => {
     setPracticePreset(preset);
@@ -473,6 +734,10 @@ export default function App() {
       mistakesCount?: number;
       source: 'recitation' | 'manual';
     }) => {
+      if (isFirebaseConfigured && !authUser) {
+        handleRequireLogin('আপনার তিলাওয়াত ও খতম অগ্রগতি সংরক্ষণ করতে Google দিয়ে লগইন করুন।');
+        return;
+      }
       const todayKey = getLocalDateKey();
       const nowIso = new Date().toISOString();
       const ayahCount = Math.max(1, entry.ayahTo - entry.ayahFrom + 1);
@@ -515,11 +780,15 @@ export default function App() {
         return next;
       });
     },
-    [],
+    [authUser, handleRequireLogin],
   );
 
   const handleUpdateKhatamGoal = useCallback(
     (goalMode: KhatamGoalMode, dailyAyahGoal: number, weeklyAyahGoal: number) => {
+      if (isFirebaseConfigured && !authUser) {
+        handleRequireLogin('খতম লক্ষ্য পরিবর্তন ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+        return;
+      }
       setKhatamState((prev) => {
         const next: PersonalKhatamState = {
           ...prev,
@@ -532,55 +801,75 @@ export default function App() {
         return next;
       });
     },
-    [],
+    [authUser, handleRequireLogin],
   );
 
-  const handleUpdateKhatamReaderName = useCallback((readerName: string) => {
-    setKhatamState((prev) => {
-      const next: PersonalKhatamState = {
-        ...prev,
-        readerName,
-        updatedAt: new Date().toISOString(),
-      };
-      savePersonalKhatam(next);
-      return next;
-    });
-  }, []);
+  const handleUpdateKhatamReaderName = useCallback(
+    (readerName: string) => {
+      if (isFirebaseConfigured && !authUser) {
+        handleRequireLogin(
+          'আপনার নাম বা প্রতিষ্ঠানের নাম যুক্ত ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।',
+        );
+        return;
+      }
+      setKhatamState((prev) => {
+        const next: PersonalKhatamState = {
+          ...prev,
+          readerName,
+          updatedAt: new Date().toISOString(),
+        };
+        savePersonalKhatam(next);
+        return next;
+      });
+    },
+    [authUser, handleRequireLogin],
+  );
 
-  const handleUpdateKhatamManualPosition = useCallback((surahId: number, ayah: number) => {
-    const surahMeta = getSurahMeta(surahId);
-    const clampedAyah = Math.max(1, Math.min(surahMeta.totalVerses, Math.floor(ayah)));
-    const para = getJuzForSurahAyah(surahMeta.id, clampedAyah);
-    const todayKey = getLocalDateKey();
-    const nowIso = new Date().toISOString();
+  const handleUpdateKhatamManualPosition = useCallback(
+    (surahId: number, ayah: number) => {
+      if (isFirebaseConfigured && !authUser) {
+        handleRequireLogin('খতম অবস্থান সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+        return;
+      }
+      const surahMeta = getSurahMeta(surahId);
+      const clampedAyah = Math.max(1, Math.min(surahMeta.totalVerses, Math.floor(ayah)));
+      const para = getJuzForSurahAyah(surahMeta.id, clampedAyah);
+      const todayKey = getLocalDateKey();
+      const nowIso = new Date().toISOString();
 
-    setKhatamState((prev) => {
-      const bookmarkLog: KhatamSessionLog = {
-        id: `kh-${Date.now()}`,
-        date: todayKey,
-        timestamp: nowIso,
-        para,
-        surahId: surahMeta.id,
-        surahNameBn: surahMeta.nameBn,
-        ayahFrom: clampedAyah,
-        ayahTo: clampedAyah,
-        ayahCount: 0,
-        source: 'manual',
-      };
-      const next: PersonalKhatamState = {
-        ...prev,
-        currentSurahId: surahMeta.id,
-        currentAyah: clampedAyah,
-        hasStarted: true,
-        history: [bookmarkLog, ...prev.history].slice(0, 120),
-        updatedAt: nowIso,
-      };
-      savePersonalKhatam(next);
-      return next;
-    });
-  }, []);
+      setKhatamState((prev) => {
+        const bookmarkLog: KhatamSessionLog = {
+          id: `kh-${Date.now()}`,
+          date: todayKey,
+          timestamp: nowIso,
+          para,
+          surahId: surahMeta.id,
+          surahNameBn: surahMeta.nameBn,
+          ayahFrom: clampedAyah,
+          ayahTo: clampedAyah,
+          ayahCount: 0,
+          source: 'manual',
+        };
+        const next: PersonalKhatamState = {
+          ...prev,
+          currentSurahId: surahMeta.id,
+          currentAyah: clampedAyah,
+          hasStarted: true,
+          history: [bookmarkLog, ...prev.history].slice(0, 120),
+          updatedAt: nowIso,
+        };
+        savePersonalKhatam(next);
+        return next;
+      });
+    },
+    [authUser, handleRequireLogin],
+  );
 
   const handleResetKhatam = useCallback(() => {
+    if (isFirebaseConfigured && !authUser) {
+      handleRequireLogin('খতম রিসেট করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+      return;
+    }
     setKhatamState((prev) => {
       const next: PersonalKhatamState = {
         ...prev,
@@ -592,29 +881,40 @@ export default function App() {
       savePersonalKhatam(next);
       return next;
     });
-  }, []);
+  }, [authUser, handleRequireLogin]);
+
+  const authUserSummary = authUser
+    ? {
+        uid: authUser.uid,
+        displayName: authUser.displayName,
+        email: authUser.email,
+        photoURL: authUser.photoURL,
+      }
+    : null;
+
+  const isPersonalStudentView = !isLoggedIn || profileState.accountType === 'personal';
+  const footerInstitution =
+    isLoggedIn && profileState.accountType === 'madrasa'
+      ? (profileState.institutionName.trim() || settings.madrasaName.trim())
+      : '';
 
   return (
     <div className="min-h-dvh flex flex-col bg-[#FAFBF9] text-[#11261E] overflow-x-clip">
       <Header
-        activeTab={activeTab}
+        activeTab={effectiveTab}
         onTabChange={handleTabChange}
         madrasaName={settings.madrasaName}
-        onMadrasaNameChange={handleMadrasaNameChange}
         isFirebaseConfigured={isFirebaseConfigured}
-        authUser={
-          authUser
-            ? {
-                uid: authUser.uid,
-                displayName: authUser.displayName,
-                email: authUser.email,
-                photoURL: authUser.photoURL,
-              }
-            : null
-        }
+        authUser={authUserSummary}
+        accountType={isLoggedIn ? profileState.accountType : null}
+        fullName={profileState.fullName}
+        institutionName={profileState.institutionName}
         authLoading={authLoading}
         syncStatus={syncStatus}
-        onGoogleLogin={() => void handleGoogleLogin()}
+        onOpenAuthModal={() => openAuthModal()}
+        onEditProfile={handleEditProfile}
+        onSwitchAccountType={handleSwitchAccountType}
+        onManualSync={() => void handleManualSync()}
         onLogout={() => void handleLogout()}
       />
 
@@ -639,7 +939,7 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'teacher' ? (
+        {effectiveTab === 'teacher' ? (
           <TeacherView
             students={students}
             records={records}
@@ -653,26 +953,25 @@ export default function App() {
             onRestoreBackup={handleRestoreBackup}
             onStartPractice={handleStartPractice}
             isFirebaseConfigured={isFirebaseConfigured}
-            authUser={
-              authUser
-                ? {
-                    uid: authUser.uid,
-                    displayName: authUser.displayName,
-                    email: authUser.email,
-                    photoURL: authUser.photoURL,
-                  }
-                : null
-            }
+            authUser={authUserSummary}
             authLoading={authLoading}
             syncStatus={syncStatus}
             lastSyncedAt={lastSyncedAt}
-            onGoogleLogin={() => void handleGoogleLogin()}
+            onGoogleLogin={() => openAuthModal()}
             onManualSync={() => void handleManualSync()}
+            onRequireLogin={handleRequireLogin}
           />
         ) : (
           <StudentView
-            mode={activeTab === 'khatam' ? 'khatam' : 'student'}
-            madrasaName={settings.madrasaName}
+            mode={effectiveTab === 'khatam' ? 'khatam' : 'student'}
+            personalMode={isPersonalStudentView}
+            isLoggedIn={isLoggedIn}
+            onRequireLogin={handleRequireLogin}
+            madrasaName={
+              isLoggedIn && profileState.accountType === 'madrasa'
+                ? profileState.institutionName.trim() || settings.madrasaName
+                : ''
+            }
             students={students}
             activeStudentId={activeStudentId}
             onSelectStudent={handleSelectStudent}
@@ -707,15 +1006,42 @@ export default function App() {
           </a>
           -এর একটি ফ্রি প্রোডাক্ট
         </span>
-        {settings.madrasaName.trim() && (
+        {footerInstitution && (
           <>
             <span aria-hidden="true"> · </span>
-            <span>{settings.madrasaName.trim()}</span>
+            <span>{footerInstitution}</span>
           </>
         )}
       </footer>
 
-      <MobileBottomNav activeTab={activeTab} onTabChange={handleTabChange} />
+      <MobileBottomNav
+        activeTab={effectiveTab}
+        onTabChange={handleTabChange}
+        isLoggedIn={isLoggedIn}
+        accountType={isLoggedIn ? profileState.accountType : null}
+      />
+
+      <AuthRoleModal
+        open={authModalOpen}
+        step={authModalStep}
+        initialRole={authModalInitialRole}
+        initialFullName={profileState.fullName || authUser?.displayName || ''}
+        initialInstitutionName={
+          profileState.institutionName ||
+          (authModalInitialRole === 'madrasa' ? settings.madrasaName : '')
+        }
+        promptMessage={authModalPrompt}
+        authLoading={authLoading}
+        savingProfile={savingProfile}
+        errorText={authModalError}
+        onClose={() => {
+          setAuthModalOpen(false);
+          setAuthModalPrompt(null);
+          setAuthModalError(null);
+        }}
+        onSelectRoleAndLogin={(role) => void handleSelectRoleAndLogin(role)}
+        onSaveProfile={(data) => void handleSaveProfile(data)}
+      />
     </div>
   );
 }

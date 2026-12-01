@@ -28,6 +28,8 @@ import {
 
 interface PersonalKhatamPanelProps {
   khatam: PersonalKhatamState;
+  isLoggedIn?: boolean;
+  onRequireLogin?: (reason: string) => void;
   onJumpToRange: (para: number, surahId: number, ayahFrom: number, ayahTo: number) => void;
   onUpdateGoal: (goalMode: KhatamGoalMode, dailyGoal: number, weeklyGoal: number) => void;
   onUpdateReaderName: (name: string) => void;
@@ -50,6 +52,8 @@ function calculateKhatamStreak(dailyLog: Record<string, number>): number {
 
 export function PersonalKhatamPanel({
   khatam,
+  isLoggedIn = true,
+  onRequireLogin,
   onJumpToRange,
   onUpdateGoal,
   onUpdateReaderName,
@@ -187,9 +191,9 @@ export function PersonalKhatamPanel({
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 sm:gap-4 items-stretch">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
       {/* Left Card: Personal Khatam Bookmark + Full Quran Completion */}
-      <div className="lg:col-span-7 bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5 flex flex-col justify-between gap-3.5">
+      <div className="lg:col-span-7 rounded-2xl border border-[#E2ECE7] bg-white shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-6 flex flex-col justify-between gap-4">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -200,14 +204,28 @@ export function PersonalKhatamPanel({
               <span aria-hidden="true" className="text-[#CAD9D1]">
                 ·
               </span>
-              <input
-                type="text"
-                value={khatam.readerName}
-                onChange={(e) => onUpdateReaderName(e.target.value)}
-                placeholder="আপনার নাম (ঐচ্ছিক)..."
-                aria-label="পাঠকের নাম"
-                className="text-xs font-medium text-[#476357] bg-transparent border-b border-[#DDE7E2] hover:border-[#0B3D2E]/50 focus:border-[#0B3D2E] focus:outline-none py-1 min-w-[130px] max-w-[180px]"
-              />
+              {isLoggedIn ? (
+                <input
+                  type="text"
+                  value={khatam.readerName}
+                  onChange={(e) => onUpdateReaderName(e.target.value)}
+                  placeholder="আপনার নাম (ঐচ্ছিক)..."
+                  aria-label="পাঠকের নাম"
+                  className="text-xs font-medium text-[#476357] bg-transparent border-b border-[#DDE7E2] hover:border-[#0B3D2E]/50 focus:border-[#0B3D2E] focus:outline-none py-1 min-w-[130px] max-w-[180px]"
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onRequireLogin?.(
+                      'আপনার নাম যুক্ত ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।',
+                    )
+                  }
+                  className="text-xs font-medium text-[#556E63] hover:text-[#0B3D2E] border-b border-dashed border-[#CAD9D1] py-0.5 cursor-pointer"
+                >
+                  {khatam.readerName.trim() || 'নাম যুক্ত করতে লগইন করুন'}
+                </button>
+              )}
             </div>
 
             {isKhatamCompleted ? (
@@ -427,7 +445,7 @@ export function PersonalKhatamPanel({
       </div>
 
       {/* Right Card: Daily / 7-Day Goal + Streak */}
-      <div className="lg:col-span-5 bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5 flex flex-col justify-between gap-3">
+      <div className="lg:col-span-5 rounded-2xl border border-[#E2ECE7] bg-white shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-6 flex flex-col justify-between gap-3.5">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="inline-flex rounded-xl bg-[#F0F5F2] p-1 border border-[#D4E2DB]">
             <button

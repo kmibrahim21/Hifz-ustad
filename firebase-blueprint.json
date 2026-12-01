@@ -7,7 +7,7 @@
       "properties": {
         "profile": {
           "type": "object",
-          "description": "Authenticated user metadata (uid, displayName, email, photoURL, lastLoginAt, updatedAt)."
+          "description": "Authenticated user profile metadata (uid, accountType, fullName, institutionName, displayName, email, photoURL, lastLoginAt, updatedAt)."
         },
         "settings": {
           "type": "object",

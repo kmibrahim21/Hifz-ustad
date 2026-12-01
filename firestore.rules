@@ -31,11 +31,14 @@ service cloud.firestore {
 
     function isValidProfile(profile, userId) {
       return profile is map
-        && profile.keys().hasAll(['uid', 'lastLoginAt', 'updatedAt'])
-        && profile.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'lastLoginAt', 'updatedAt'])
+        && profile.keys().hasAll(['uid', 'accountType', 'fullName', 'institutionName', 'lastLoginAt', 'updatedAt'])
+        && profile.keys().hasOnly(['uid', 'accountType', 'fullName', 'institutionName', 'displayName', 'email', 'photoURL', 'lastLoginAt', 'updatedAt'])
         && profile.uid is string
         && profile.uid == userId
         && profile.uid == request.auth.uid
+        && profile.accountType in ['personal', 'madrasa']
+        && profile.fullName is string && profile.fullName.size() <= 200
+        && profile.institutionName is string && profile.institutionName.size() <= 200
         && profile.lastLoginAt is string && profile.lastLoginAt.size() <= 64
         && profile.updatedAt is string && profile.updatedAt.size() <= 64
         && (!('displayName' in profile) || profile.displayName == null || (profile.displayName is string && profile.displayName.size() <= 200))

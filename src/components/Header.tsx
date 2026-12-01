@@ -1,14 +1,21 @@
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookmarkCheck,
   BookOpen,
-  Check,
+  Building2,
+  ChevronDown,
   Cloud,
   GraduationCap,
   Loader2,
   LogOut,
+  Pencil,
+  RefreshCw,
+  ShieldCheck,
+  UserCheck,
   Users,
 } from 'lucide-react';
+import type { AccountType } from '../types/hifz';
 
 export type AppTab = 'student' | 'khatam' | 'teacher';
 export type CloudSyncStatus = 'idle' | 'syncing' | 'synced' | 'error';
@@ -20,16 +27,51 @@ export interface AuthUserSummary {
   photoURL: string | null;
 }
 
+export interface HeaderNavItem {
+  id: AppTab;
+  label: string;
+  mobileLabel: string;
+  Icon: typeof GraduationCap;
+}
+
+export function getNavItemsForRole(
+  isLoggedIn: boolean,
+  accountType: AccountType | null,
+): HeaderNavItem[] {
+  if (isLoggedIn && accountType === 'personal') {
+    return [
+      { id: 'student', label: 'তিলাওয়াত যাচাই', mobileLabel: 'তিলাওয়াত', Icon: BookOpen },
+      { id: 'khatam', label: 'আমার খতম', mobileLabel: 'খতম', Icon: BookmarkCheck },
+    ];
+  }
+  if (isLoggedIn && accountType === 'madrasa') {
+    return [
+      { id: 'student', label: 'সবক যাচাই', mobileLabel: 'সবক যাচাই', Icon: GraduationCap },
+      { id: 'teacher', label: 'উস্তাদ ড্যাশবোর্ড', mobileLabel: 'উস্তাদ', Icon: Users },
+    ];
+  }
+  // Guest preview mode
+  return [
+    { id: 'student', label: 'তিলাওয়াত যাচাই', mobileLabel: 'তিলাওয়াত', Icon: BookOpen },
+    { id: 'teacher', label: 'মাদ্রাসা ডেমো', mobileLabel: 'মাদ্রাসা ডেমো', Icon: Users },
+  ];
+}
+
 interface HeaderProps {
   activeTab: AppTab;
   onTabChange: (tab: AppTab) => void;
   madrasaName: string;
-  onMadrasaNameChange: (name: string) => void;
   isFirebaseConfigured?: boolean;
   authUser?: AuthUserSummary | null;
+  accountType?: AccountType | null;
+  fullName?: string;
+  institutionName?: string;
   authLoading?: boolean;
   syncStatus?: CloudSyncStatus;
-  onGoogleLogin?: () => void;
+  onOpenAuthModal?: () => void;
+  onEditProfile?: () => void;
+  onSwitchAccountType?: () => void;
+  onManualSync?: () => void;
   onLogout?: () => void;
 }
 
@@ -56,42 +98,82 @@ function GoogleIcon({ className = 'w-4 h-4' }: { className?: string }) {
   );
 }
 
-const NAV_ITEMS: Array<{
-  id: AppTab;
-  label: string;
-  mobileLabel: string;
-  Icon: typeof GraduationCap;
-}> = [
-  { id: 'student', label: 'ছাত্র', mobileLabel: 'ছাত্র', Icon: GraduationCap },
-  { id: 'khatam', label: 'ব্যক্তিগত খতম', mobileLabel: 'খতম', Icon: BookmarkCheck },
-  { id: 'teacher', label: 'উস্তাদ', mobileLabel: 'উস্তাদ', Icon: Users },
-];
-
 export function Header({
   activeTab,
   onTabChange,
   madrasaName,
-  onMadrasaNameChange,
   isFirebaseConfigured = false,
   authUser = null,
+  accountType = null,
+  fullName = '',
+  institutionName = '',
   authLoading = false,
   syncStatus = 'idle',
-  onGoogleLogin,
+  onOpenAuthModal,
+  onEditProfile,
+  onSwitchAccountType,
+  onManualSync,
   onLogout,
 }: HeaderProps) {
-  const firstName =
-    authUser?.displayName?.trim().split(/\s+/)[0] ||
+  const [profileOpen, setProfileOpen] = useState(false);
+  const popoverContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const isLoggedIn = Boolean(authUser);
+  const navItems = getNavItemsForRole(isLoggedIn, accountType);
+
+  const resolvedName =
+    fullName.trim() ||
+    authUser?.displayName?.trim() ||
     authUser?.email?.split('@')[0] ||
-    'ইউজার';
-  const initialLetter = firstName.charAt(0).toUpperCase();
+    'ব্যবহারকারী';
+  const shortName = resolvedName.split(/\s+/)[0] || resolvedName;
+  const initialLetter = resolvedName.charAt(0).toUpperCase();
+  const resolvedInstitution = institutionName.trim() || madrasaName.trim();
+
+  const subtitleText = !isLoggedIn
+    ? 'ফ্রি প্রিভিউ · কুরআন তিলাওয়াত যাচাই'
+    : accountType === 'madrasa'
+      ? resolvedInstitution || 'মাদ্রাসা / উস্তাদ প্যানেল'
+      : `ব্যক্তিগত · ${resolvedName}`;
+
+  useEffect(() => {
+    if (!profileOpen) return;
+    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
+      const target = e.target as Node | null;
+      if (
+        popoverContainerRef.current &&
+        target &&
+        !popoverContainerRef.current.contains(target)
+      ) {
+        setProfileOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setProfileOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [profileOpen]);
+
+  useEffect(() => {
+    if (!isLoggedIn) {
+      setProfileOpen(false);
+    }
+  }, [isLoggedIn]);
 
   return (
     <header className="sticky top-0 z-30 bg-[#0B3D2E] text-white border-b border-[#C99A3B]/45 shadow-sm">
-      <div className="max-w-6xl mx-auto px-3.5 sm:px-6 h-14 sm:h-auto sm:py-2.5 flex items-center justify-between gap-2 sm:gap-4">
-        {/* Brand + inline Madrasa name or Personal Khatam subtitle */}
+      <div className="max-w-6xl mx-auto px-3.5 sm:px-6 h-15 sm:h-auto sm:py-3 flex items-center justify-between gap-2.5 sm:gap-4">
+        {/* Clean Brand + Read-only Role Subtitle */}
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <div
-            className="w-9 h-9 rounded-xl bg-[#C99A3B]/20 border border-[#C99A3B]/50 flex items-center justify-center shrink-0 text-[#E8C56E]"
+            className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-[#C99A3B]/20 border border-[#C99A3B]/50 flex items-center justify-center shrink-0 text-[#E8C56E]"
             aria-hidden="true"
           >
             <BookOpen className="w-5 h-5" />
@@ -113,29 +195,18 @@ export function Header({
                 </a>
               </span>
             </div>
-            {activeTab === 'khatam' ? (
-              <p className="text-[11px] sm:text-[13px] text-[#E8D7A8] leading-tight truncate">
-                ব্যক্তিগত কুরআন খতম ও দৈনিক লক্ষ্য
-              </p>
-            ) : (
-              <input
-                type="text"
-                value={madrasaName}
-                onChange={(e) => onMadrasaNameChange(e.target.value)}
-                placeholder="মাদ্রাসার নাম লিখুন..."
-                aria-label="মাদ্রাসার নাম"
-                className="w-full max-w-[240px] bg-transparent text-[11px] sm:text-[13px] text-[#E8D7A8] placeholder:text-emerald-200/60 border-b border-transparent hover:border-[#C99A3B]/40 focus:border-[#E8C56E] focus:outline-none py-0.5 truncate transition-colors"
-              />
-            )}
+            <p className="text-[11px] sm:text-[13px] text-[#E8D7A8] leading-tight truncate mt-0.5">
+              {subtitleText}
+            </p>
           </div>
         </div>
 
-        {/* Desktop & Tablet inline tabs */}
+        {/* Desktop & Tablet 2-tab Role-Filtered Navigation */}
         <nav
           aria-label="মোড নির্বাচন"
           className="hidden md:flex items-center p-1 bg-[#072B20] rounded-xl border border-emerald-800/70 shrink-0"
         >
-          {NAV_ITEMS.map(({ id, label, Icon }) => {
+          {navItems.map(({ id, label, Icon }) => {
             const active = activeTab === id;
             return (
               <button
@@ -143,10 +214,10 @@ export function Header({
                 type="button"
                 onClick={() => onTabChange(id)}
                 aria-current={active ? 'page' : undefined}
-                className={`min-h-[38px] px-3.5 rounded-lg text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[38px] px-4 rounded-lg text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all duration-200 cursor-pointer ${
                   active
                     ? 'bg-[#C99A3B] text-[#072B20] shadow-xs'
-                    : 'text-emerald-100 hover:text-white'
+                    : 'text-emerald-100 hover:text-white hover:bg-white/5'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
@@ -156,15 +227,15 @@ export function Header({
           })}
         </nav>
 
-        {/* Optional Google Login / Cloud Sync Status */}
+        {/* Optional Google Login / Account Profile Pill & Popover */}
         {isFirebaseConfigured && (
-          <div className="shrink-0 flex items-center gap-1.5">
+          <div ref={popoverContainerRef} className="relative shrink-0">
             {!authUser ? (
               <button
                 type="button"
-                onClick={onGoogleLogin}
+                onClick={onOpenAuthModal}
                 disabled={authLoading}
-                className="min-h-[36px] sm:min-h-[38px] px-2.5 sm:px-3 rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-60 border border-[#C99A3B]/45 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                className="min-h-[38px] px-3 sm:px-3.5 rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-60 border border-[#C99A3B]/50 text-white text-xs sm:text-[13px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-all duration-200"
               >
                 {authLoading ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E8C56E]" />
@@ -174,78 +245,202 @@ export function Header({
                 <span>গুগল লগইন</span>
               </button>
             ) : (
-              <div className="flex items-center gap-1.5 pl-1.5 pr-1 py-1 rounded-xl bg-[#072B20] border border-emerald-800/80">
-                {authUser.photoURL ? (
-                  <img
-                    src={authUser.photoURL}
-                    alt={firstName}
-                    referrerPolicy="no-referrer"
-                    className="w-6 h-6 rounded-full object-cover border border-[#C99A3B]/60 shrink-0"
-                  />
-                ) : (
-                  <span
-                    aria-hidden="true"
-                    className="w-6 h-6 rounded-full bg-[#C99A3B]/25 border border-[#C99A3B]/60 text-[#E8C56E] text-[11px] font-bold flex items-center justify-center shrink-0"
-                  >
-                    {initialLetter}
-                  </span>
-                )}
-
-                <div className="hidden sm:flex flex-col leading-none pr-1 max-w-[115px]">
-                  <span className="text-xs font-semibold text-white truncate">
-                    {firstName}
-                  </span>
-                  <span className="text-[10px] text-[#E8D7A8]/90 inline-flex items-center gap-1 mt-0.5 whitespace-nowrap">
-                    {syncStatus === 'syncing' ? (
-                      <>
-                        <Loader2 className="w-2.5 h-2.5 animate-spin text-[#E8C56E]" />
-                        <span>সিঙ্ক হচ্ছে...</span>
-                      </>
-                    ) : syncStatus === 'error' ? (
-                      <>
-                        <AlertCircle className="w-2.5 h-2.5 text-rose-300" />
-                        <span className="text-rose-200">সিঙ্ক ব্যর্থ</span>
-                      </>
-                    ) : (
-                      <>
-                        <Cloud className="w-2.5 h-2.5 text-emerald-300" />
-                        <span>সিঙ্ক হয়েছে</span>
-                      </>
-                    )}
-                  </span>
-                </div>
-
-                {/* Mobile compact sync dot */}
-                <span
-                  className="sm:hidden inline-flex items-center text-[10px] text-[#E8D7A8]"
-                  title={
-                    syncStatus === 'syncing'
-                      ? 'সিঙ্ক হচ্ছে...'
-                      : syncStatus === 'error'
-                        ? 'সিঙ্ক ব্যর্থ'
-                        : 'সিঙ্ক হয়েছে'
-                  }
-                >
-                  {syncStatus === 'syncing' ? (
-                    <Loader2 className="w-3 h-3 animate-spin text-[#E8C56E]" />
-                  ) : syncStatus === 'error' ? (
-                    <AlertCircle className="w-3 h-3 text-rose-300" />
-                  ) : (
-                    <Check className="w-3 h-3 text-emerald-300" />
-                  )}
-                </span>
-
+              <>
                 <button
                   type="button"
-                  onClick={onLogout}
-                  title="লগআউট"
-                  aria-label="লগআউট"
-                  className="min-h-[28px] px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[#E8D7A8] hover:text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                  onClick={() => setProfileOpen((v) => !v)}
+                  aria-expanded={profileOpen}
+                  aria-haspopup="dialog"
+                  className="min-h-[38px] pl-1.5 pr-2.5 py-1 rounded-full bg-[#072B20] hover:bg-[#062219] border border-[#C99A3B]/45 text-white inline-flex items-center gap-2 transition-all duration-200 cursor-pointer"
                 >
-                  <LogOut className="w-3 h-3 shrink-0" />
-                  <span className="hidden sm:inline">লগআউট</span>
+                  <div className="relative shrink-0">
+                    {authUser.photoURL ? (
+                      <img
+                        src={authUser.photoURL}
+                        alt={resolvedName}
+                        referrerPolicy="no-referrer"
+                        className="w-7 h-7 rounded-full object-cover border border-[#C99A3B]/70"
+                      />
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        className="w-7 h-7 rounded-full bg-[#C99A3B]/25 border border-[#C99A3B]/70 text-[#E8C56E] text-xs font-bold flex items-center justify-center"
+                      >
+                        {initialLetter}
+                      </span>
+                    )}
+                    <span
+                      aria-hidden="true"
+                      className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[#072B20] ${
+                        syncStatus === 'syncing'
+                          ? 'bg-[#E8C56E] animate-pulse'
+                          : syncStatus === 'error'
+                            ? 'bg-rose-400'
+                            : 'bg-emerald-400'
+                      }`}
+                    />
+                  </div>
+
+                  <span className="text-xs font-semibold text-white max-w-[88px] sm:max-w-[130px] truncate">
+                    {shortName}
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-[#E8D7A8] transition-transform duration-200 ${
+                      profileOpen ? 'rotate-180' : ''
+                    }`}
+                  />
                 </button>
-              </div>
+
+                {/* Account Profile Card Popover */}
+                {profileOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="অ্যাকাউন্ট প্রোফাইল"
+                    className="absolute right-0 mt-2 w-[calc(100vw-28px)] max-w-[320px] rounded-2xl bg-white text-[#11261E] border border-[#DCE7E1] shadow-2xl overflow-hidden z-50 animate-modal-enter"
+                  >
+                    {/* User Identity Header */}
+                    <div className="p-4 bg-[#F7FAF8] border-b border-[#E5EFEA] flex items-start gap-3">
+                      {authUser.photoURL ? (
+                        <img
+                          src={authUser.photoURL}
+                          alt={resolvedName}
+                          referrerPolicy="no-referrer"
+                          className="w-11 h-11 rounded-full object-cover border-2 border-[#C99A3B]/60 shrink-0"
+                        />
+                      ) : (
+                        <span
+                          aria-hidden="true"
+                          className="w-11 h-11 rounded-full bg-[#0B3D2E] text-[#E8C56E] text-base font-bold flex items-center justify-center shrink-0"
+                        >
+                          {initialLetter}
+                        </span>
+                      )}
+
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-bold text-[#0B3D2E] truncate">
+                          {resolvedName}
+                        </p>
+                        {authUser.email && (
+                          <p className="text-[11px] text-[#556E63] truncate">
+                            {authUser.email}
+                          </p>
+                        )}
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                              accountType === 'madrasa'
+                                ? 'bg-[#FCF6E6] text-[#7A5912] border-[#E7D5A3]'
+                                : 'bg-[#EAF5EF] text-[#0B3D2E] border-[#C4DDD0]'
+                            }`}
+                          >
+                            {accountType === 'madrasa' ? (
+                              <>
+                                <Building2 className="w-2.5 h-2.5" />
+                                <span>মাদ্রাসা / উস্তাদ</span>
+                              </>
+                            ) : (
+                              <>
+                                <UserCheck className="w-2.5 h-2.5" />
+                                <span>ব্যক্তিগত অ্যাকাউন্ট</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="p-3.5 space-y-2.5">
+                      {accountType === 'madrasa' && (
+                        <div className="p-2.5 rounded-xl bg-[#FAFBF9] border border-[#E5EFEA]">
+                          <p className="text-[10px] font-semibold text-[#556E63]">
+                            প্রতিষ্ঠানের নাম
+                          </p>
+                          <p className="text-xs font-bold text-[#0B3D2E] mt-0.5 break-words">
+                            {resolvedInstitution || 'নির্ধারিত নয়'}
+                          </p>
+                        </div>
+                      )}
+
+                      {/* Cloud Sync Status Row */}
+                      <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-[#F4F8F5] border border-[#DCE7E1]">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0B3D2E]">
+                          {syncStatus === 'syncing' ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#B88A2E]" />
+                              <span>সিঙ্ক হচ্ছে...</span>
+                            </>
+                          ) : syncStatus === 'error' ? (
+                            <>
+                              <AlertCircle className="w-3.5 h-3.5 text-[#C62828]" />
+                              <span className="text-[#991B1B]">সিঙ্কে সমস্যা হয়েছে</span>
+                            </>
+                          ) : (
+                            <>
+                              <ShieldCheck className="w-3.5 h-3.5 text-[#15803D]" />
+                              <span>ক্লাউডে সুরক্ষিত</span>
+                            </>
+                          )}
+                        </span>
+
+                        {onManualSync && (
+                          <button
+                            type="button"
+                            onClick={() => onManualSync()}
+                            disabled={syncStatus === 'syncing'}
+                            className="text-[11px] font-semibold text-[#0B3D2E] hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>সিঙ্ক</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Profile Actions */}
+                      <div className="space-y-1.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProfileOpen(false);
+                            onEditProfile?.();
+                          }}
+                          className="w-full min-h-[38px] px-3 py-2 rounded-xl border border-[#D4E2DB] bg-white hover:bg-[#F4F8F5] text-[#0B3D2E] text-xs font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5 text-[#B88A2E]" />
+                          <span>প্রোফাইল সম্পাদনা</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProfileOpen(false);
+                            onSwitchAccountType?.();
+                          }}
+                          className="w-full min-h-[38px] px-3 py-2 rounded-xl border border-[#D4E2DB] bg-white hover:bg-[#F4F8F5] text-[#476357] text-xs font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer text-left"
+                        >
+                          <Cloud className="w-3.5 h-3.5 text-[#0B3D2E] shrink-0" />
+                          <span>
+                            {accountType === 'madrasa'
+                              ? 'অ্যাকাউন্টের ধরন বদলান (ব্যক্তিগত)'
+                              : 'অ্যাকাউন্টের ধরন বদলান (মাদ্রাসা)'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProfileOpen(false);
+                            onLogout?.();
+                          }}
+                          className="w-full min-h-[38px] px-3 py-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#991B1B] text-xs font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
+                        >
+                          <LogOut className="w-3.5 h-3.5" />
+                          <span>লগআউট</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
@@ -257,16 +452,25 @@ export function Header({
 interface MobileBottomNavProps {
   activeTab: AppTab;
   onTabChange: (tab: AppTab) => void;
+  isLoggedIn?: boolean;
+  accountType?: AccountType | null;
 }
 
-export function MobileBottomNav({ activeTab, onTabChange }: MobileBottomNavProps) {
+export function MobileBottomNav({
+  activeTab,
+  onTabChange,
+  isLoggedIn = false,
+  accountType = null,
+}: MobileBottomNavProps) {
+  const navItems = getNavItemsForRole(isLoggedIn, accountType);
+
   return (
     <nav
       aria-label="মোবাইল নেভিগেশন"
       className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#DDE7E2] shadow-[0_-4px_20px_rgba(11,61,46,0.08)] pb-[env(safe-area-inset-bottom)]"
     >
-      <div className="grid grid-cols-3 h-[58px] max-w-md mx-auto px-2">
-        {NAV_ITEMS.map(({ id, mobileLabel, Icon }) => {
+      <div className="grid grid-cols-2 h-[60px] max-w-md mx-auto px-3 gap-2">
+        {navItems.map(({ id, mobileLabel, Icon }) => {
           const active = activeTab === id;
           return (
             <button
@@ -277,16 +481,16 @@ export function MobileBottomNav({ activeTab, onTabChange }: MobileBottomNavProps
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
               aria-current={active ? 'page' : undefined}
-              className={`relative flex flex-col items-center justify-center gap-0.5 rounded-xl my-1 transition-colors cursor-pointer ${
+              className={`relative flex flex-col items-center justify-center gap-0.5 rounded-xl my-1 transition-all duration-200 cursor-pointer ${
                 active
-                  ? 'text-[#0B3D2E] bg-[#EEF5F1]'
+                  ? 'text-[#0B3D2E] bg-[#EEF5F1] shadow-2xs'
                   : 'text-[#556E63] hover:text-[#0B3D2E]'
               }`}
             >
               {active && (
                 <span
                   aria-hidden="true"
-                  className="absolute top-0 w-8 h-0.5 rounded-full bg-[#C99A3B]"
+                  className="absolute top-0 w-10 h-0.5 rounded-full bg-[#C99A3B]"
                 />
               )}
               <Icon className={`w-5 h-5 shrink-0 ${active ? 'text-[#0B3D2E]' : ''}`} />
@@ -304,4 +508,3 @@ export function MobileBottomNav({ activeTab, onTabChange }: MobileBottomNavProps
     </nav>
   );
 }
-

@@ -1,3 +1,5 @@
+export type AccountType = 'personal' | 'madrasa';
+
 export type SabakType = 'sabak' | 'sabqi' | 'manzil';
 
 export type WordStatus = 'correct' | 'missed' | 'wrong' | 'repeated' | 'harakat';

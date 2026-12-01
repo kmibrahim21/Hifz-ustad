@@ -1,6 +1,6 @@
 import { getApp, getApps, initializeApp, type FirebaseApp, type FirebaseOptions } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
+import { getFirestore, type Firestore } from 'firebase/firestore';
 
 interface AppletFirebaseConfig extends FirebaseOptions {
   firestoreDatabaseId?: string;
@@ -90,17 +90,6 @@ if (resolved.config) {
     dbInstance = resolved.databaseId
       ? getFirestore(appInstance, resolved.databaseId)
       : getFirestore(appInstance);
-
-    const activeDb = dbInstance;
-    void (async function testConnection() {
-      try {
-        await getDocFromServer(doc(activeDb, 'test', 'connection'));
-      } catch (error) {
-        if (error instanceof Error && error.message.includes('the client is offline')) {
-          console.error('Please check your Firebase configuration.');
-        }
-      }
-    })();
   } catch (error) {
     console.warn('Firebase initialization skipped:', error);
     appInstance = null;

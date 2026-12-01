@@ -67,6 +67,7 @@ interface TeacherViewProps {
   lastSyncedAt?: string | null;
   onGoogleLogin?: () => void;
   onManualSync?: () => void;
+  onRequireLogin?: (reason: string) => void;
 }
 
 export function TeacherView({
@@ -88,7 +89,15 @@ export function TeacherView({
   lastSyncedAt = null,
   onGoogleLogin,
   onManualSync,
+  onRequireLogin,
 }: TeacherViewProps) {
+  const needsLoginGuard = isFirebaseConfigured && !authUser;
+  const requireLoginForPersonalization = (
+    reason = 'আপনার নাম বা প্রতিষ্ঠানের নাম যুক্ত ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।',
+  ) => {
+    onRequireLogin?.(reason);
+  };
+
   const [filter, setFilter] = useState<DashboardFilter>('all');
   const [selectedStudentId, setSelectedStudentId] = useState<string>(students[0]?.id ?? '');
   const [showAddForm, setShowAddForm] = useState<boolean>(false);
@@ -275,6 +284,10 @@ export function TeacherView({
   };
 
   const handleStartEditStudent = (student: Student) => {
+    if (needsLoginGuard) {
+      requireLoginForPersonalization('ছাত্রের তথ্য সম্পাদনা ও সংরক্ষণ করতে Google দিয়ে লগইন করুন।');
+      return;
+    }
     setConfirmDeleteStudentId(null);
     setEditingStudentId(student.id);
     setEditName(student.name);
@@ -388,12 +401,36 @@ export function TeacherView({
 
   return (
     <div className="space-y-4 sm:space-y-5">
+      {needsLoginGuard && (
+        <div className="rounded-2xl border border-[#E7D8B1] bg-[#FCF9F0] p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs sm:text-sm font-bold text-[#0B3D2E]">
+              মাদ্রাসা ড্যাশবোর্ড প্রিভিউ মোড
+            </p>
+            <p className="text-xs text-[#556E63] mt-0.5">
+              প্রতিষ্ঠানের নাম, ছাত্র তালিকা ও সবক রেকর্ড সংরক্ষণ করতে Google দিয়ে লগইন করুন।
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              requireLoginForPersonalization(
+                'মাদ্রাসার নাম ও ছাত্র তালিকা যুক্ত ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।',
+              )
+            }
+            className="min-h-[40px] px-4 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs font-semibold shrink-0 transition-all duration-200 cursor-pointer"
+          >
+            গুগল লগইন করুন
+          </button>
+        </div>
+      )}
+
       {/* 4 Clickable Dashboard Metric Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
         <button
           type="button"
           onClick={() => setFilter(filter === 'gave_today' ? 'all' : 'gave_today')}
-          className={`p-3.5 sm:p-4 rounded-2xl border text-left transition-colors cursor-pointer ${
+          className={`p-3.5 sm:p-4 rounded-2xl border text-left transition-all duration-200 cursor-pointer shadow-[0_2px_10px_rgba(11,61,46,0.04)] ${
             filter === 'gave_today'
               ? 'bg-[#0B3D2E] text-white border-[#0B3D2E]'
               : 'bg-white text-[#11261E] border-[#DDE7E2] hover:bg-[#F4F8F5]'
@@ -421,7 +458,7 @@ export function TeacherView({
         <button
           type="button"
           onClick={() => setFilter(filter === 'missed_today' ? 'all' : 'missed_today')}
-          className={`p-4 rounded-2xl border text-left transition-colors cursor-pointer ${
+          className={`p-3.5 sm:p-4 rounded-2xl border text-left transition-all duration-200 cursor-pointer shadow-[0_2px_10px_rgba(11,61,46,0.04)] ${
             filter === 'missed_today'
               ? 'bg-[#7A5912] text-white border-[#7A5912]'
               : 'bg-white text-[#11261E] border-[#DDE7E2] hover:bg-[#FCF9F0]'
@@ -449,7 +486,7 @@ export function TeacherView({
         <button
           type="button"
           onClick={() => setFilter(filter === 'weak' ? 'all' : 'weak')}
-          className={`p-4 rounded-2xl border text-left transition-colors cursor-pointer ${
+          className={`p-3.5 sm:p-4 rounded-2xl border text-left transition-all duration-200 cursor-pointer shadow-[0_2px_10px_rgba(11,61,46,0.04)] ${
             filter === 'weak'
               ? 'bg-[#B91C1C] text-white border-[#B91C1C]'
               : 'bg-white text-[#11261E] border-[#FECACA] hover:bg-[#FEF2F2]'
@@ -479,7 +516,7 @@ export function TeacherView({
         <button
           type="button"
           onClick={() => setFilter(filter === 'needs_manzil' ? 'all' : 'needs_manzil')}
-          className={`p-4 rounded-2xl border text-left transition-colors cursor-pointer ${
+          className={`p-3.5 sm:p-4 rounded-2xl border text-left transition-all duration-200 cursor-pointer shadow-[0_2px_10px_rgba(11,61,46,0.04)] ${
             filter === 'needs_manzil'
               ? 'bg-[#0B3D2E] text-white border-[#0B3D2E]'
               : 'bg-white text-[#11261E] border-[#DDE7E2] hover:bg-[#F4F8F5]'
@@ -509,7 +546,7 @@ export function TeacherView({
       <div className="flex flex-col gap-4 lg:grid lg:grid-cols-12 lg:gap-5 lg:items-start">
         {/* Left Column on Desktop (contents on mobile so Settings sits below Student Details) */}
         <div className="contents lg:block lg:col-span-5 lg:space-y-4">
-          <section className="order-1 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] overflow-hidden">
+          <section className="order-1 lg:order-none bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] overflow-hidden transition-all duration-200">
             <div className="p-4 border-b border-[#EEF3F0] flex items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-[#0B3D2E]">
@@ -528,8 +565,16 @@ export function TeacherView({
 
               <button
                 type="button"
-                onClick={() => setShowAddForm((v) => !v)}
-                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                onClick={() => {
+                  if (needsLoginGuard) {
+                    requireLoginForPersonalization(
+                      'নতুন ছাত্র যুক্ত ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।',
+                    );
+                    return;
+                  }
+                  setShowAddForm((v) => !v);
+                }}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-all duration-200 cursor-pointer"
               >
                 {showAddForm ? <X className="w-4 h-4" /> : <UserPlus className="w-4 h-4" />}
                 <span>{showAddForm ? 'বন্ধ করুন' : 'নতুন ছাত্র'}</span>
@@ -628,8 +673,16 @@ export function TeacherView({
                   {students.length === 0 && !showAddForm && (
                     <button
                       type="button"
-                      onClick={() => setShowAddForm(true)}
-                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      onClick={() => {
+                        if (needsLoginGuard) {
+                          requireLoginForPersonalization(
+                            'নতুন ছাত্র যুক্ত ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।',
+                          );
+                          return;
+                        }
+                        setShowAddForm(true);
+                      }}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-all duration-200 cursor-pointer"
                     >
                       <UserPlus className="w-4 h-4" />
                       <span>প্রথম ছাত্র যুক্ত করুন</span>
@@ -715,11 +768,16 @@ export function TeacherView({
 
                           <button
                             type="button"
-                            onClick={() =>
-                              isEditing
-                                ? setEditingStudentId(null)
-                                : handleStartEditStudent(item.student)
-                            }
+                            onClick={() => {
+                              if (needsLoginGuard) {
+                                requireLoginForPersonalization(
+                                  'ছাত্রের তথ্য সম্পাদনা করতে Google দিয়ে লগইন করুন।',
+                                );
+                                return;
+                              }
+                              if (isEditing) setEditingStudentId(null);
+                              else handleStartEditStudent(item.student);
+                            }}
                             aria-label={`${item.student.name}-এর তথ্য সম্পাদনা`}
                             title="তথ্য সম্পাদনা"
                             className="w-9 h-9 rounded-lg text-[#476357] hover:text-[#0B3D2E] hover:bg-[#E4EFE9] flex items-center justify-center cursor-pointer"
@@ -730,6 +788,12 @@ export function TeacherView({
                           <button
                             type="button"
                             onClick={() => {
+                              if (needsLoginGuard) {
+                                requireLoginForPersonalization(
+                                  'ছাত্রের তালিকা পরিবর্তন করতে Google দিয়ে লগইন করুন।',
+                                );
+                                return;
+                              }
                               setEditingStudentId(null);
                               setConfirmDeleteStudentId(isDeleting ? null : item.student.id);
                             }}
@@ -861,10 +925,21 @@ export function TeacherView({
           </section>
 
           {/* Madrasa & Teacher Settings + Backup & Clear Data Card */}
-          <section className="order-3 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5 space-y-3.5">
-            <div className="flex items-center gap-2 text-[#0B3D2E]">
-              <Settings className="w-4 h-4 text-[#B88A2E]" />
-              <h3 className="text-sm font-bold">মাদ্রাসা ও উস্তাদ সেটিংস</h3>
+          <section className="order-3 lg:order-none bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-6 space-y-3.5 transition-all duration-200">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[#0B3D2E]">
+                <Settings className="w-4 h-4 text-[#B88A2E]" />
+                <h3 className="text-sm font-bold">মাদ্রাসা ও উস্তাদ সেটিংস</h3>
+              </div>
+              {needsLoginGuard && (
+                <button
+                  type="button"
+                  onClick={() => requireLoginForPersonalization()}
+                  className="text-[11px] font-semibold text-[#7A5912] hover:underline cursor-pointer"
+                >
+                  লগইন করে সম্পাদনা করুন
+                </button>
+              )}
             </div>
             <p className="text-xs text-[#556E63]">
               এখানে দেওয়া নাম অভিভাবকের হোয়াটসঅ্যাপ রিপোর্টে স্বয়ংক্রিয়ভাবে যুক্ত হবে।
@@ -878,11 +953,23 @@ export function TeacherView({
                   id="set-madrasa"
                   type="text"
                   value={settings.madrasaName}
-                  onChange={(e) =>
-                    onUpdateSettings({ ...settings, madrasaName: e.target.value })
-                  }
-                  placeholder="মাদ্রাসার নাম লিখুন"
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F7FAF8] border border-[#CAD9D1] text-sm focus:outline-none focus:border-[#0B3D2E]"
+                  readOnly={needsLoginGuard}
+                  onClick={() => {
+                    if (needsLoginGuard) requireLoginForPersonalization();
+                  }}
+                  onChange={(e) => {
+                    if (needsLoginGuard) {
+                      requireLoginForPersonalization();
+                      return;
+                    }
+                    onUpdateSettings({ ...settings, madrasaName: e.target.value });
+                  }}
+                  placeholder={needsLoginGuard ? 'লগইন করে মাদ্রাসার নাম যুক্ত করুন' : 'মাদ্রাসার নাম লিখুন'}
+                  className={`w-full min-h-[44px] px-3.5 rounded-xl border text-sm focus:outline-none ${
+                    needsLoginGuard
+                      ? 'bg-[#F4F8F5] border-[#DCE7E1] text-[#556E63] cursor-pointer'
+                      : 'bg-[#F7FAF8] border-[#CAD9D1] focus:border-[#0B3D2E]'
+                  }`}
                 />
               </div>
 
@@ -894,11 +981,23 @@ export function TeacherView({
                   id="set-teacher"
                   type="text"
                   value={settings.teacherName}
-                  onChange={(e) =>
-                    onUpdateSettings({ ...settings, teacherName: e.target.value })
-                  }
-                  placeholder="উস্তাদের নাম লিখুন"
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F7FAF8] border border-[#CAD9D1] text-sm focus:outline-none focus:border-[#0B3D2E]"
+                  readOnly={needsLoginGuard}
+                  onClick={() => {
+                    if (needsLoginGuard) requireLoginForPersonalization();
+                  }}
+                  onChange={(e) => {
+                    if (needsLoginGuard) {
+                      requireLoginForPersonalization();
+                      return;
+                    }
+                    onUpdateSettings({ ...settings, teacherName: e.target.value });
+                  }}
+                  placeholder={needsLoginGuard ? 'লগইন করে উস্তাদের নাম যুক্ত করুন' : 'উস্তাদের নাম লিখুন'}
+                  className={`w-full min-h-[44px] px-3.5 rounded-xl border text-sm focus:outline-none ${
+                    needsLoginGuard
+                      ? 'bg-[#F4F8F5] border-[#DCE7E1] text-[#556E63] cursor-pointer'
+                      : 'bg-[#F7FAF8] border-[#CAD9D1] focus:border-[#0B3D2E]'
+                  }`}
                 />
               </div>
 
@@ -906,12 +1005,16 @@ export function TeacherView({
                 <input
                   type="checkbox"
                   checked={settings.includeAppSignature !== false}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    if (needsLoginGuard) {
+                      requireLoginForPersonalization();
+                      return;
+                    }
                     onUpdateSettings({
                       ...settings,
                       includeAppSignature: e.target.checked,
-                    })
-                  }
+                    });
+                  }}
                   className="w-4 h-4 rounded border-[#CAD9D1] accent-[#0B3D2E] cursor-pointer"
                 />
                 <span className="text-xs text-[#476357]">রিপোর্টে অ্যাপের লিংক যুক্ত রাখুন</span>
@@ -933,9 +1036,17 @@ export function TeacherView({
                     </p>
                     <button
                       type="button"
-                      onClick={onGoogleLogin}
+                      onClick={() => {
+                        if (onRequireLogin) {
+                          requireLoginForPersonalization(
+                            'আপনার মাদ্রাসা ও ছাত্র তালিকা ক্লাউডে সংরক্ষণ করতে Google দিয়ে লগইন করুন।',
+                          );
+                        } else {
+                          onGoogleLogin?.();
+                        }
+                      }}
                       disabled={authLoading}
-                      className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                      className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-all duration-200"
                     >
                       {authLoading ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E8C56E]" />
@@ -1013,7 +1124,15 @@ export function TeacherView({
 
                 <button
                   type="button"
-                  onClick={() => restoreInputRef.current?.click()}
+                  onClick={() => {
+                    if (needsLoginGuard) {
+                      requireLoginForPersonalization(
+                        'ব্যাকআপ রিস্টোর করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।',
+                      );
+                      return;
+                    }
+                    restoreInputRef.current?.click();
+                  }}
                   className="min-h-[42px] px-3 py-2 rounded-xl border border-[#BFD0C7] bg-white hover:bg-[#F4F8F5] text-[#0B3D2E] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Upload className="w-3.5 h-3.5 shrink-0" />
@@ -1031,7 +1150,15 @@ export function TeacherView({
               {!confirmClearAll ? (
                 <button
                   type="button"
-                  onClick={() => setConfirmClearAll(true)}
+                  onClick={() => {
+                    if (needsLoginGuard) {
+                      requireLoginForPersonalization(
+                        'ডেটা রিসেট করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।',
+                      );
+                      return;
+                    }
+                    setConfirmClearAll(true);
+                  }}
                   className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#991B1B] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5 shrink-0" />
@@ -1089,7 +1216,7 @@ export function TeacherView({
           {selectedSummary ? (
             <>
               {/* Student Profile + Completed Paras Counter */}
-              <section className="bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5">
+              <section className="bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-6 transition-all duration-200">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div>
                     <h2 className="text-xl font-bold text-[#0B3D2E]">
@@ -1118,12 +1245,18 @@ export function TeacherView({
                       <button
                         type="button"
                         aria-label="সম্পন্ন পারা কমান"
-                        onClick={() =>
+                        onClick={() => {
+                          if (needsLoginGuard) {
+                            requireLoginForPersonalization(
+                              'ছাত্রের পারা আপডেট করতে Google দিয়ে লগইন করুন।',
+                            );
+                            return;
+                          }
                           onUpdateStudent({
                             ...selectedSummary.student,
                             completedParas: Math.max(0, selectedSummary.student.completedParas - 1),
-                          })
-                        }
+                          });
+                        }}
                         className="w-10 h-10 sm:w-9 sm:h-9 rounded-lg bg-white border border-[#CAD9D1] flex items-center justify-center text-[#0B3D2E] hover:bg-[#EDF4F0] cursor-pointer"
                       >
                         <Minus className="w-4 h-4" />
@@ -1134,12 +1267,18 @@ export function TeacherView({
                       <button
                         type="button"
                         aria-label="সম্পন্ন পারা বাড়ান"
-                        onClick={() =>
+                        onClick={() => {
+                          if (needsLoginGuard) {
+                            requireLoginForPersonalization(
+                              'ছাত্রের পারা আপডেট করতে Google দিয়ে লগইন করুন।',
+                            );
+                            return;
+                          }
                           onUpdateStudent({
                             ...selectedSummary.student,
                             completedParas: Math.min(30, selectedSummary.student.completedParas + 1),
-                          })
-                        }
+                          });
+                        }}
                         className="w-10 h-10 sm:w-9 sm:h-9 rounded-lg bg-white border border-[#CAD9D1] flex items-center justify-center text-[#0B3D2E] hover:bg-[#EDF4F0] cursor-pointer"
                       >
                         <Plus className="w-4 h-4" />
@@ -1223,7 +1362,7 @@ export function TeacherView({
               </section>
 
               {/* WhatsApp Guardian Report Card */}
-              <section className="bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5 space-y-3">
+              <section className="bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-6 space-y-3 transition-all duration-200">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm sm:text-base font-bold text-[#0B3D2E]">
                     অভিভাবকের রিপোর্ট (হোয়াটসঅ্যাপ)
@@ -1293,7 +1432,7 @@ export function TeacherView({
               </section>
 
               {/* Weak Ayahs List */}
-              <section className="bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5">
+              <section className="bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-6 transition-all duration-200">
                 <h3 className="text-sm sm:text-base font-bold text-[#0B3D2E] mb-3">
                   দুর্বল আয়াতসমূহ (আবার দোহরানো প্রয়োজন)
                 </h3>
@@ -1339,7 +1478,7 @@ export function TeacherView({
               </section>
 
               {/* Full Sabak History List */}
-              <section className="bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5">
+              <section className="bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-6 transition-all duration-200">
                 <div className="flex items-center justify-between mb-3">
                   <h3 className="text-sm sm:text-base font-bold text-[#0B3D2E]">
                     সম্পূর্ণ সবক ইতিহাস

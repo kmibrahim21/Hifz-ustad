@@ -160,6 +160,9 @@ export interface PracticePreset {
 
 interface StudentViewProps {
   mode?: 'student' | 'khatam';
+  personalMode?: boolean;
+  isLoggedIn?: boolean;
+  onRequireLogin?: (reason: string) => void;
   madrasaName?: string;
   students: Student[];
   activeStudentId: string;
@@ -192,6 +195,9 @@ interface StudentViewProps {
 
 export function StudentView({
   mode = 'student',
+  personalMode = false,
+  isLoggedIn = false,
+  onRequireLogin,
   madrasaName,
   students,
   activeStudentId,
@@ -209,6 +215,7 @@ export function StudentView({
   onResetKhatam,
 }: StudentViewProps) {
   const isKhatamMode = mode === 'khatam' && Boolean(khatamState);
+  const hideMadrasaFeatures = personalMode || isKhatamMode;
   const [sabakType, setSabakType] = useState<SabakType>('sabak');
   const [selectedPara, setSelectedPara] = useState<number>(1);
   const [selectedSurahId, setSelectedSurahId] = useState<number>(1); // সূরা ফাতিহা
@@ -1778,6 +1785,10 @@ export function StudentView({
 
   const handleQuickAddStudent = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isLoggedIn && onRequireLogin) {
+      onRequireLogin('ছাত্রের নাম যুক্ত ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+      return;
+    }
     const trimmed = quickStudentName.trim();
     if (!trimmed) return;
     onAddStudent({
@@ -1791,7 +1802,11 @@ export function StudentView({
 
   const handleSubmitSabak = () => {
     if (!evaluation || submitted) return;
-    if (isKhatamMode) {
+    if (isKhatamMode || personalMode) {
+      if (!isLoggedIn && onRequireLogin) {
+        onRequireLogin('আপনার তিলাওয়াত ও অগ্রগতি সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+        return;
+      }
       onLogKhatamSession?.({
         para: selectedPara,
         surahId: selectedSurahId,
@@ -1803,6 +1818,10 @@ export function StudentView({
         source: 'recitation',
       });
       setSubmitted(true);
+      return;
+    }
+    if (!isLoggedIn && onRequireLogin) {
+      onRequireLogin('সবক জমা ও সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
       return;
     }
     if (!activeStudent) {
@@ -1831,6 +1850,10 @@ export function StudentView({
 
   const handleCompleteKhatamChunk = () => {
     if (!isKhatamMode) return;
+    if (!isLoggedIn && onRequireLogin) {
+      onRequireLogin('আপনার খতম অগ্রগতি সংরক্ষণ করতে অনুগ্রহ করে Google দিয়ে লগইন করুন।');
+      return;
+    }
     onLogKhatamSession?.({
       para: selectedPara,
       surahId: selectedSurahId,
@@ -1937,7 +1960,8 @@ export function StudentView({
   );
 
   const lastOverallSabak = useMemo(() => {
-    if (isKhatamMode && khatamState?.hasStarted) {
+    if (hideMadrasaFeatures) {
+      if (!isLoggedIn || !khatamState?.hasStarted) return null;
       return {
         surahId: khatamState.currentSurahId,
         surahNameBn: getSurahMeta(khatamState.currentSurahId).nameBn,
@@ -1946,10 +1970,11 @@ export function StudentView({
       };
     }
     return studentRecordsSorted[0] ?? null;
-  }, [isKhatamMode, khatamState, studentRecordsSorted]);
+  }, [hideMadrasaFeatures, isLoggedIn, khatamState, studentRecordsSorted]);
 
   const lastSurahSabak = useMemo(() => {
-    if (isKhatamMode && khatamState?.hasStarted) {
+    if (hideMadrasaFeatures) {
+      if (!isLoggedIn || !khatamState?.hasStarted) return null;
       if (khatamState.currentSurahId > selectedSurahId) {
         return {
           surahId: selectedSurahId,
@@ -1969,10 +1994,11 @@ export function StudentView({
       return null;
     }
     return studentRecordsSorted.find((r) => r.surahId === selectedSurahId) ?? null;
-  }, [isKhatamMode, khatamState, selectedSurahId, surahMeta, studentRecordsSorted]);
+  }, [hideMadrasaFeatures, isLoggedIn, khatamState, selectedSurahId, surahMeta, studentRecordsSorted]);
 
   const lastJuzSabak = useMemo(() => {
-    if (isKhatamMode && khatamState?.hasStarted) {
+    if (hideMadrasaFeatures) {
+      if (!isLoggedIn || !khatamState?.hasStarted) return null;
       if (
         isSurahAyahRangeInJuz(
           selectedPara,
@@ -2004,7 +2030,7 @@ export function StudentView({
         isSurahAyahRangeInJuz(selectedPara, r.surahId, r.ayahFrom, r.ayahTo),
       ) ?? null
     );
-  }, [isKhatamMode, khatamState, selectedPara, studentRecordsSorted]);
+  }, [hideMadrasaFeatures, isLoggedIn, khatamState, selectedPara, studentRecordsSorted]);
 
   const surahProgress = useMemo(
     () =>
@@ -2034,10 +2060,12 @@ export function StudentView({
 
   return (
     <div className="space-y-5">
-      {/* Top Row: Either Personal Khatam Tracker OR Student Selector + Streak */}
+      {/* Top Row: Personal Khatam Tracker (in Khatam tab) OR Madrasa Student Selector + Streak */}
       {isKhatamMode && khatamState ? (
         <PersonalKhatamPanel
           khatam={khatamState}
+          isLoggedIn={isLoggedIn}
+          onRequireLogin={onRequireLogin}
           onJumpToRange={handleJumpToKhatamRange}
           onUpdateGoal={(gMode, daily, weekly) =>
             onUpdateKhatamGoal?.(gMode, daily, weekly)
@@ -2048,9 +2076,9 @@ export function StudentView({
           }
           onResetKhatam={() => onResetKhatam?.()}
         />
-      ) : (
+      ) : !personalMode ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-          <div className="lg:col-span-5 bg-white rounded-2xl border border-[#DDE7E2] p-4 flex flex-col justify-between gap-3">
+          <div className="lg:col-span-5 bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-5 flex flex-col justify-between gap-3 transition-all duration-200">
             {students.length > 0 ? (
               <>
                 <div>
@@ -2099,7 +2127,7 @@ export function StudentView({
                   />
                   <button
                     type="submit"
-                    className="min-h-[44px] px-4 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs sm:text-sm font-semibold shrink-0 cursor-pointer"
+                    className="min-h-[44px] px-4 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs sm:text-sm font-semibold shrink-0 cursor-pointer transition-all duration-200"
                   >
                     যুক্ত করুন
                   </button>
@@ -2112,7 +2140,7 @@ export function StudentView({
           </div>
 
           {/* Daily Streak & Weekly Progress Bar */}
-          <div className="lg:col-span-7 bg-white rounded-2xl border border-[#DDE7E2] p-3.5 sm:p-4 grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:gap-4 items-center">
+          <div className="lg:col-span-7 bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:gap-4 items-center transition-all duration-200">
             <div className="flex items-center gap-3">
               <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-[#FCF6E6] border border-[#EADCB6] flex items-center justify-center text-[#B88A2E] shrink-0">
                 <Flame className="w-5 h-5 sm:w-6 sm:h-6" />
@@ -2154,15 +2182,15 @@ export function StudentView({
             </div>
           </div>
         </div>
-      )}
+      ) : null}
 
       {/* Main Two-Column Workspace on Desktop, Ergonomic Reading-First Order on Mobile */}
       <div className="flex flex-col gap-4 lg:grid lg:grid-cols-12 lg:gap-5 lg:items-start">
         {/* Left Column on Desktop (contents on mobile for seamless card ordering) */}
         <div className="contents lg:block lg:col-span-5 lg:space-y-4">
-          {/* 1. Sabak Type Picker (Shown in Student mode; hidden in Personal Khatam mode) */}
-          {!isKhatamMode && (
-            <div className="order-1 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-3.5 sm:p-4">
+          {/* 1. Sabak Type Picker (Shown in Madrasa Student mode only; hidden in Personal & Khatam modes) */}
+          {!hideMadrasaFeatures && (
+            <div className="order-1 lg:order-none bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-5 transition-all duration-200">
               <p className="text-xs font-semibold text-[#476357] mb-2">সবকের ধরন বেছে নিন</p>
               <div className="grid grid-cols-3 gap-2">
                 {(['sabak', 'sabqi', 'manzil'] as SabakType[]).map((type) => {
@@ -2172,7 +2200,7 @@ export function StudentView({
                       key={type}
                       type="button"
                       onClick={() => setSabakType(type)}
-                      className={`min-h-[54px] sm:min-h-[58px] px-2 py-2 rounded-xl border text-center transition-colors cursor-pointer flex flex-col items-center justify-center ${
+                      className={`min-h-[54px] sm:min-h-[58px] px-2 py-2 rounded-xl border text-center transition-all duration-200 cursor-pointer flex flex-col items-center justify-center ${
                         active
                           ? 'bg-[#0B3D2E] text-white border-[#0B3D2E] shadow-xs'
                           : 'bg-[#F7FAF8] text-[#17352A] border-[#D6E3DC] hover:bg-[#EDF4F0]'
@@ -2196,7 +2224,15 @@ export function StudentView({
           )}
 
           {/* 2. Para / Surah / Ayah Range Picker */}
-          <div className="order-2 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-3.5 sm:p-4 space-y-3">
+          <div className="order-2 lg:order-none bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-5 space-y-3 transition-all duration-200">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#EEF3F0]">
+              <span className="inline-flex items-center gap-2 text-xs font-bold text-[#0B3D2E]">
+                <span className="w-5 h-5 rounded-full bg-[#0B3D2E] text-[#E8C56E] text-[11px] font-bold inline-flex items-center justify-center">
+                  ১
+                </span>
+                <span>সূরা ও আয়াত বাছাই</span>
+              </span>
+            </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-3">
               <div>
                 <label
@@ -2355,7 +2391,8 @@ export function StudentView({
               <p className="text-[11px] text-[#556E63] leading-relaxed tabular-nums">
                 {activeSabakForScope ? (
                   <>
-                    সর্বশেষ সবক: {activeSabakForScope.surahNameBn} (
+                    {hideMadrasaFeatures ? 'সর্বশেষ তিলাওয়াত' : 'সর্বশেষ সবক'}:{' '}
+                    {activeSabakForScope.surahNameBn} (
                     {toBnDigits(activeSabakForScope.ayahFrom)}–
                     {toBnDigits(activeSabakForScope.ayahTo)} আয়াত) ·{' '}
                     {toBnDigits(activeProgress.completedAyahs)}/
@@ -2363,14 +2400,17 @@ export function StudentView({
                   </>
                 ) : lastOverallSabak ? (
                   <>
-                    এই {progressScope === 'surah' ? 'সূরায়' : 'পারায়'} এখনো সবক জমা হয়নি ·
-                    সর্বশেষ সবক: {lastOverallSabak.surahNameBn} (
+                    এই {progressScope === 'surah' ? 'সূরায়' : 'পারায়'} এখনো{' '}
+                    {hideMadrasaFeatures ? 'তিলাওয়াত সেভ হয়নি' : 'সবক জমা হয়নি'} ·{' '}
+                    {hideMadrasaFeatures ? 'সর্বশেষ তিলাওয়াত' : 'সর্বশেষ সবক'}:{' '}
+                    {lastOverallSabak.surahNameBn} (
                     {toBnDigits(lastOverallSabak.ayahFrom)}–
                     {toBnDigits(lastOverallSabak.ayahTo)} আয়াত)
                   </>
                 ) : (
                   <>
-                    এখনো কোনো সবক জমা হয়নি · মোট {toBnDigits(activeProgress.totalAyahs)} আয়াত
+                    এখনো কোনো {hideMadrasaFeatures ? 'তিলাওয়াত সেভ হয়নি' : 'সবক জমা হয়নি'} · মোট{' '}
+                    {toBnDigits(activeProgress.totalAyahs)} আয়াত
                   </>
                 )}
               </p>
@@ -2378,7 +2418,17 @@ export function StudentView({
           </div>
 
           {/* 3. Live Typing Box (Top during recording!) + Harakat Mode Toggle + Big Red Mic Button */}
-          <div className="order-4 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5 text-center">
+          <div className="order-4 lg:order-none bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-6 text-center transition-all duration-200">
+            {!isRecording && (
+              <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-[#EEF3F0] text-left">
+                <span className="inline-flex items-center gap-2 text-xs font-bold text-[#0B3D2E]">
+                  <span className="w-5 h-5 rounded-full bg-[#0B3D2E] text-[#E8C56E] text-[11px] font-bold inline-flex items-center justify-center">
+                    ২
+                  </span>
+                  <span>তিলাওয়াত শুরু করুন</span>
+                </span>
+              </div>
+            )}
             {/* Live Surah + Spoken Arabic Display while reciting — rendered directly beneath Mushaf for instant mobile visibility */}
             {(isRecording || (isEvaluating && Boolean(liveTranscript))) && (
               <div
@@ -2716,14 +2766,14 @@ export function StudentView({
           {/* Verified Uthmani Quran Text Card */}
           <section
             aria-label="পবিত্র কুরআনের আয়াত"
-            className="order-3 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] shadow-xs overflow-hidden"
+            className="order-3 lg:order-none bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] overflow-hidden transition-all duration-200"
           >
             {/* Surah Header + Script Style / Font Size / Hifz Toggle Controls */}
             <div className="px-4 sm:px-6 py-3.5 sm:py-4 bg-[#0B3D2E] text-white islamic-pattern-subtle border-b border-[#C99A3B]/45 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
               <div className="min-w-0">
                 <p className="text-[11px] sm:text-xs text-[#E8D7A8]">
                   পারা {toBnDigits(selectedPara)}
-                  {!isKhatamMode && ` · ${SABAK_TYPE_LABELS[sabakType].label}`} · আয়াত{' '}
+                  {!hideMadrasaFeatures && ` · ${SABAK_TYPE_LABELS[sabakType].label}`} · আয়াত{' '}
                   {toBnDigits(ayahFrom)}–{toBnDigits(ayahTo)}
                 </p>
                 <h2 className="text-base sm:text-xl font-bold text-white mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
@@ -2963,83 +3013,106 @@ export function StudentView({
                 surahNameBn={surahMeta.nameBn}
                 ayahFrom={ayahFrom}
                 ayahTo={ayahTo}
-                studentName={isKhatamMode ? khatamState?.readerName || undefined : activeStudent?.name}
-                madrasaName={madrasaName}
-                sabakTypeLabel={!isKhatamMode ? SABAK_TYPE_LABELS[sabakType].label : undefined}
+                studentName={
+                  hideMadrasaFeatures
+                    ? isLoggedIn
+                      ? khatamState?.readerName || undefined
+                      : undefined
+                    : activeStudent?.name
+                }
+                madrasaName={hideMadrasaFeatures ? undefined : madrasaName}
+                sabakTypeLabel={!hideMadrasaFeatures ? SABAK_TYPE_LABELS[sabakType].label : undefined}
                 evaluation={evaluation}
                 submitted={submitted}
                 onRetry={handleRetry}
                 onSubmit={handleSubmitSabak}
-                submitButtonLabel={isKhatamMode ? 'খতম অগ্রগতিতে সেভ করুন' : 'সবক জমা দাও'}
-                submittedButtonLabel={isKhatamMode ? 'খতম অগ্রগতি সেভ হয়েছে' : 'সবক জমা হয়েছে'}
+                submitButtonLabel={
+                  isKhatamMode
+                    ? 'খতম অগ্রগতিতে সেভ করুন'
+                    : personalMode
+                      ? 'খতম ও অনুশীলন লগে সেভ করুন'
+                      : 'সবক জমা দাও'
+                }
+                submittedButtonLabel={
+                  isKhatamMode
+                    ? 'খতম অগ্রগতি সেভ হয়েছে'
+                    : personalMode
+                      ? 'সেভ হয়েছে'
+                      : 'সবক জমা হয়েছে'
+                }
               />
             </div>
           )}
 
           {/* Weekly Progress Chart (Recharts) */}
-          <div className="order-6 lg:order-none">
-            <WeeklyProgressChart
-              records={isKhatamMode ? khatamChartRecords : records}
-              studentId={isKhatamMode ? 'khatam-self' : activeStudent?.id}
-              studentName={
-                isKhatamMode ? khatamState?.readerName || undefined : activeStudent?.name
-              }
-            />
-          </div>
+          {(!hideMadrasaFeatures || isLoggedIn) && (
+            <div className="order-6 lg:order-none">
+              <WeeklyProgressChart
+                records={hideMadrasaFeatures ? khatamChartRecords : records}
+                studentId={hideMadrasaFeatures ? 'khatam-self' : activeStudent?.id}
+                studentName={
+                  hideMadrasaFeatures ? khatamState?.readerName || undefined : activeStudent?.name
+                }
+              />
+            </div>
+          )}
 
-          {/* Recent History: Personal Khatam Logs OR Active Student Sabak Register */}
-          {isKhatamMode && khatamState && khatamState.history.length > 0 ? (
-            <section className="order-7 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5">
-              <div className="flex items-center justify-between mb-3">
-                <h3 className="text-sm font-bold text-[#0B3D2E]">
-                  সাম্প্রতিক খতম তিলাওয়াত ইতিহাস
-                </h3>
-                <span className="text-xs text-[#556E63] tabular-nums">
-                  সর্বশেষ {toBnDigits(Math.min(5, khatamState.history.length))}টি
-                </span>
-              </div>
-              <div className="divide-y divide-[#EEF3F0]">
-                {khatamState.history.slice(0, 5).map((entry) => (
-                  <div
-                    key={entry.id}
-                    className="py-2.5 flex items-center justify-between gap-3 text-sm"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-semibold text-[#11261E] truncate">
-                        {entry.surahNameBn} ({toBnDigits(entry.ayahFrom)}–
-                        {toBnDigits(entry.ayahTo)} আয়াত)
-                      </p>
-                      <p className="text-xs text-[#556E63] tabular-nums">
-                        {formatBnDate(entry.date)} · পারা {toBnDigits(entry.para)} ·{' '}
-                        {toBnDigits(entry.ayahCount)} আয়াত
-                        {entry.source === 'manual' ? ' · ম্যানুয়াল আপডেট' : ''}
-                      </p>
-                    </div>
-                    {typeof entry.score === 'number' ? (
-                      <div
-                        className={`font-bold text-base tabular-nums shrink-0 ${
-                          entry.score < 70
-                            ? 'text-[#C62828]'
-                            : entry.score >= 85
-                              ? 'text-[#15803D]'
-                              : 'text-[#B88A2E]'
-                        }`}
-                      >
-                        {toBnDigits(entry.score)}/১০০
+          {/* Recent History: Personal Khatam Logs (when logged in) OR Active Student Sabak Register */}
+          {hideMadrasaFeatures ? (
+            isLoggedIn &&
+            khatamState &&
+            khatamState.history.length > 0 && (
+              <section className="order-7 lg:order-none bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-6 transition-all duration-200">
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-sm font-bold text-[#0B3D2E]">
+                    সাম্প্রতিক খতম তিলাওয়াত ইতিহাস
+                  </h3>
+                  <span className="text-xs text-[#556E63] tabular-nums">
+                    সর্বশেষ {toBnDigits(Math.min(5, khatamState.history.length))}টি
+                  </span>
+                </div>
+                <div className="divide-y divide-[#EEF3F0]">
+                  {khatamState.history.slice(0, 5).map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="py-2.5 flex items-center justify-between gap-3 text-sm"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-[#11261E] truncate">
+                          {entry.surahNameBn} ({toBnDigits(entry.ayahFrom)}–
+                          {toBnDigits(entry.ayahTo)} আয়াত)
+                        </p>
+                        <p className="text-xs text-[#556E63] tabular-nums">
+                          {formatBnDate(entry.date)} · পারা {toBnDigits(entry.para)} ·{' '}
+                          {toBnDigits(entry.ayahCount)} আয়াত
+                          {entry.source === 'manual' ? ' · ম্যানুয়াল আপডেট' : ''}
+                        </p>
                       </div>
-                    ) : (
-                      <span className="text-xs font-semibold text-[#15803D] shrink-0">
-                        সম্পন্ন
-                      </span>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </section>
+                      {typeof entry.score === 'number' ? (
+                        <div
+                          className={`font-bold text-base tabular-nums shrink-0 ${
+                            entry.score < 70
+                              ? 'text-[#C62828]'
+                              : entry.score >= 85
+                                ? 'text-[#15803D]'
+                                : 'text-[#B88A2E]'
+                          }`}
+                        >
+                          {toBnDigits(entry.score)}/১০০
+                        </div>
+                      ) : (
+                        <span className="text-xs font-semibold text-[#15803D] shrink-0">
+                          সম্পন্ন
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )
           ) : (
-            !isKhatamMode &&
             studentRecentRecords.length > 0 && (
-              <section className="order-7 lg:order-none bg-white rounded-2xl border border-[#DDE7E2] p-4 sm:p-5">
+              <section className="order-7 lg:order-none bg-white rounded-2xl border border-[#E2ECE7] shadow-[0_2px_10px_rgba(11,61,46,0.04)] p-4 sm:p-6 transition-all duration-200">
                 <div className="flex items-center justify-between mb-3">
                   <h3 className="text-sm font-bold text-[#0B3D2E]">
                     {activeStudent?.name}-এর সাম্প্রতিক সবক রেজিস্টার

@@ -1,5 +1,6 @@
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import type {
+  AccountType,
   MadrasaSettings,
   PersonalKhatamState,
   SabakRecord,
@@ -39,6 +40,9 @@ export interface FirestoreErrorInfo {
 
 export interface UserCloudProfile {
   uid: string;
+  accountType: AccountType;
+  fullName: string;
+  institutionName: string;
   displayName: string | null;
   email: string | null;
   photoURL: string | null;
@@ -53,6 +57,14 @@ export interface UserCloudData {
   records: SabakRecord[];
   activeStudentId: string;
   personalKhatam?: PersonalKhatamState;
+}
+
+export function isProfileSetupComplete(profile: UserCloudProfile | null | undefined): boolean {
+  if (!profile) return false;
+  if (profile.accountType === 'madrasa') {
+    return Boolean(profile.institutionName.trim() && profile.fullName.trim());
+  }
+  return Boolean(profile.fullName.trim());
 }
 
 export function handleFirestoreError(
@@ -206,8 +218,18 @@ function sanitizeKhatamForCloud(
 
 export function buildCloudPayload(uid: string, data: UserCloudData): UserCloudData {
   const nowIso = new Date().toISOString();
+  const accountType: AccountType = data.profile.accountType === 'madrasa' ? 'madrasa' : 'personal';
+  const fullName = (data.profile.fullName ?? '').trim().slice(0, 200);
+  const institutionName =
+    accountType === 'madrasa'
+      ? (data.profile.institutionName ?? '').trim().slice(0, 200)
+      : '';
+
   const profile: UserCloudProfile = {
     uid,
+    accountType,
+    fullName,
+    institutionName,
     displayName: data.profile.displayName ? data.profile.displayName.slice(0, 200) : null,
     email: data.profile.email ? data.profile.email.slice(0, 200) : null,
     photoURL: data.profile.photoURL ? data.profile.photoURL.slice(0, 1024) : null,
@@ -250,9 +272,37 @@ export async function fetchUserCloudData(uid: string): Promise<UserCloudData | n
         ? raw.activeStudentId
         : (students[0]?.id ?? '');
 
+    const rawAccountType = raw.profile?.accountType;
+    const inferredAccountType: AccountType =
+      rawAccountType === 'madrasa' || rawAccountType === 'personal'
+        ? rawAccountType
+        : settings.madrasaName.trim() || students.length > 0
+          ? 'madrasa'
+          : 'personal';
+
+    const rawFullName =
+      typeof raw.profile?.fullName === 'string' ? raw.profile.fullName.trim() : '';
+    const fallbackFullName =
+      inferredAccountType === 'madrasa'
+        ? settings.teacherName.trim() || (typeof raw.profile?.displayName === 'string' ? raw.profile.displayName.trim() : '')
+        : (raw.personalKhatam?.readerName?.trim() ?? '') ||
+          (typeof raw.profile?.displayName === 'string' ? raw.profile.displayName.trim() : '');
+
+    const rawInstitutionName =
+      typeof raw.profile?.institutionName === 'string'
+        ? raw.profile.institutionName.trim()
+        : '';
+    const institutionName =
+      inferredAccountType === 'madrasa'
+        ? rawInstitutionName || settings.madrasaName.trim()
+        : '';
+
     return {
       profile: {
         uid,
+        accountType: inferredAccountType,
+        fullName: rawFullName || fallbackFullName,
+        institutionName,
         displayName: typeof raw.profile?.displayName === 'string' ? raw.profile.displayName : null,
         email: typeof raw.profile?.email === 'string' ? raw.profile.email : null,
         photoURL: typeof raw.profile?.photoURL === 'string' ? raw.profile.photoURL : null,
