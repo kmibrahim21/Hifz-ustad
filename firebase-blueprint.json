@@ -1,0 +1,43 @@
+{
+  "entities": {
+    "UserCloudWorkspace": {
+      "title": "UserCloudWorkspace",
+      "description": "Single-document cloud backup & sync workspace for an authenticated Hifz Ustad user containing profile, madrasa settings, student roster, latest sabak records (max 500), active student ID, and optional personal khatam state.",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "type": "object",
+          "description": "Authenticated user metadata (uid, displayName, email, photoURL, lastLoginAt, updatedAt)."
+        },
+        "settings": {
+          "type": "object",
+          "description": "MadrasaSettings (madrasaName, teacherName, includeAppSignature)."
+        },
+        "students": {
+          "type": "array",
+          "description": "List of Student objects (capped at 500 entries)."
+        },
+        "records": {
+          "type": "array",
+          "description": "Latest SabakRecord objects (capped at 500 entries to remain well below Firestore 1MB limit)."
+        },
+        "activeStudentId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Currently selected student ID."
+        },
+        "personalKhatam": {
+          "type": "object",
+          "description": "Optional PersonalKhatamState bookmark and goal progress."
+        }
+      },
+      "required": ["profile", "settings", "students", "records", "activeStudentId"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserCloudWorkspace" },
+      "description": "Per-user single Firestore document storing Hifz Ustad settings, students, and up to 500 latest sabak records."
+    }
+  }
+}

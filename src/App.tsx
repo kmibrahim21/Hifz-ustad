@@ -1,5 +1,19 @@
-import { useCallback, useState } from 'react';
-import { Header, MobileBottomNav, type AppTab } from './components/Header';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import { AlertCircle, X } from 'lucide-react';
+import {
+  Header,
+  MobileBottomNav,
+  type AppTab,
+  type CloudSyncStatus,
+} from './components/Header';
 import { HelpGuide } from './components/HelpGuide';
 import { StudentView, type PracticePreset } from './components/StudentView';
 import { TeacherView } from './components/TeacherView';
@@ -8,6 +22,13 @@ import {
   getQuranCumulativeAyahIndex,
   getSurahMeta,
 } from './data/quranMeta';
+import {
+  fetchUserCloudData,
+  formatFirebaseAuthErrorBn,
+  saveUserCloudData,
+  type UserCloudData,
+} from './services/cloudSyncService';
+import { auth, googleProvider, isFirebaseConfigured } from './services/firebase';
 import {
   clearAllMadrasaData,
   loadActiveStudentId,
@@ -45,6 +66,269 @@ export default function App() {
   const [khatamState, setKhatamState] = useState<PersonalKhatamState>(() =>
     loadPersonalKhatam(),
   );
+
+  // Optional Firebase Auth & Cloud Sync state
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(false);
+  const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>('idle');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [cloudNotice, setCloudNotice] = useState<{
+    type: 'error' | 'success';
+    text: string;
+  } | null>(null);
+
+  const hydratedUidRef = useRef<string | null>(null);
+  const suppressNextAutoSaveRef = useRef<boolean>(false);
+  const debounceTimerRef = useRef<number | null>(null);
+  const lastLoginAtRef = useRef<string>(new Date().toISOString());
+
+  const latestWorkspaceRef = useRef({
+    settings,
+    students,
+    records,
+    activeStudentId,
+    khatamState,
+  });
+  latestWorkspaceRef.current = {
+    settings,
+    students,
+    records,
+    activeStudentId,
+    khatamState,
+  };
+
+  const buildCurrentPayload = useCallback(
+    (user: User, updatedAt?: string): UserCloudData => {
+      const nowIso = updatedAt ?? new Date().toISOString();
+      const ws = latestWorkspaceRef.current;
+      return {
+        profile: {
+          uid: user.uid,
+          displayName: user.displayName ?? null,
+          email: user.email ?? null,
+          photoURL: user.photoURL ?? null,
+          lastLoginAt: lastLoginAtRef.current,
+          updatedAt: nowIso,
+        },
+        settings: ws.settings,
+        students: ws.students,
+        records: ws.records,
+        activeStudentId: ws.activeStudentId,
+        personalKhatam: ws.khatamState,
+      };
+    },
+    [],
+  );
+
+  // Mount Firebase redirect check + auth state observer
+  useEffect(() => {
+    if (!isFirebaseConfigured || !auth) return;
+
+    let cancelled = false;
+
+    void getRedirectResult(auth).catch((error) => {
+      if (cancelled) return;
+      setCloudNotice({
+        type: 'error',
+        text: formatFirebaseAuthErrorBn(error),
+      });
+    });
+
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      if (cancelled) return;
+
+      if (!nextUser) {
+        if (debounceTimerRef.current) {
+          window.clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        hydratedUidRef.current = null;
+        suppressNextAutoSaveRef.current = false;
+        setAuthUser(null);
+        setSyncStatus('idle');
+        return;
+      }
+
+      setAuthUser(nextUser);
+      lastLoginAtRef.current = new Date().toISOString();
+
+      if (hydratedUidRef.current === nextUser.uid) {
+        return;
+      }
+
+      setSyncStatus('syncing');
+      void (async () => {
+        try {
+          const cloudData = await fetchUserCloudData(nextUser.uid);
+          if (cancelled) return;
+
+          if (cloudData) {
+            // Existing cloud account -> load cloud data into app state & localStorage
+            suppressNextAutoSaveRef.current = true;
+            saveSettings(cloudData.settings);
+            saveStudents(cloudData.students);
+            saveSabakRecords(cloudData.records);
+            saveActiveStudentId(cloudData.activeStudentId);
+            setSettings(cloudData.settings);
+            setStudents(cloudData.students);
+            setRecords(cloudData.records);
+            setActiveStudentId(cloudData.activeStudentId);
+            if (cloudData.personalKhatam) {
+              savePersonalKhatam(cloudData.personalKhatam);
+              setKhatamState(cloudData.personalKhatam);
+            }
+            hydratedUidRef.current = nextUser.uid;
+            setSyncStatus('synced');
+            setLastSyncedAt(cloudData.profile.updatedAt || new Date().toISOString());
+          } else {
+            // First-time cloud login -> upload current local workspace so nothing is lost
+            const nowIso = new Date().toISOString();
+            const payload = buildCurrentPayload(nextUser, nowIso);
+            await saveUserCloudData(nextUser.uid, payload);
+            if (cancelled) return;
+            hydratedUidRef.current = nextUser.uid;
+            setSyncStatus('synced');
+            setLastSyncedAt(nowIso);
+          }
+        } catch (error) {
+          if (cancelled) return;
+          // Allow future edits/manual sync without crashing; keep local data untouched
+          hydratedUidRef.current = nextUser.uid;
+          setSyncStatus('error');
+          setCloudNotice({
+            type: 'error',
+            text: formatFirebaseAuthErrorBn(error),
+          });
+        }
+      })();
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [buildCurrentPayload]);
+
+  // Debounced (1500ms) automatic cloud save whenever logged-in user edits data
+  useEffect(() => {
+    if (!isFirebaseConfigured || !authUser) return;
+    if (hydratedUidRef.current !== authUser.uid) return;
+
+    if (suppressNextAutoSaveRef.current) {
+      suppressNextAutoSaveRef.current = false;
+      return;
+    }
+
+    if (debounceTimerRef.current) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      const nowIso = new Date().toISOString();
+      setSyncStatus('syncing');
+      const payload = buildCurrentPayload(authUser, nowIso);
+      void saveUserCloudData(authUser.uid, payload)
+        .then(() => {
+          setSyncStatus('synced');
+          setLastSyncedAt(nowIso);
+        })
+        .catch((error) => {
+          setSyncStatus('error');
+          setCloudNotice({
+            type: 'error',
+            text: formatFirebaseAuthErrorBn(error),
+          });
+        });
+    }, 1500);
+
+    return () => {
+      if (debounceTimerRef.current) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [
+    authUser,
+    settings,
+    students,
+    records,
+    activeStudentId,
+    khatamState,
+    buildCurrentPayload,
+  ]);
+
+  const handleGoogleLogin = useCallback(async () => {
+    if (!isFirebaseConfigured || !auth || !googleProvider) return;
+    setCloudNotice(null);
+    setAuthLoading(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/popup-blocked') {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirectError) {
+          setCloudNotice({
+            type: 'error',
+            text: formatFirebaseAuthErrorBn(redirectError),
+          });
+        }
+      } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+        setCloudNotice({
+          type: 'error',
+          text: formatFirebaseAuthErrorBn(error),
+        });
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    if (!auth) return;
+    if (debounceTimerRef.current) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    try {
+      await signOut(auth);
+      setCloudNotice(null);
+    } catch (error) {
+      setCloudNotice({
+        type: 'error',
+        text: formatFirebaseAuthErrorBn(error),
+      });
+    }
+  }, []);
+
+  const handleManualSync = useCallback(async () => {
+    if (!isFirebaseConfigured || !authUser) return;
+    if (debounceTimerRef.current) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    setCloudNotice(null);
+    setSyncStatus('syncing');
+    const nowIso = new Date().toISOString();
+    try {
+      const payload = buildCurrentPayload(authUser, nowIso);
+      await saveUserCloudData(authUser.uid, payload);
+      setSyncStatus('synced');
+      setLastSyncedAt(nowIso);
+    } catch (error) {
+      setSyncStatus('error');
+      setCloudNotice({
+        type: 'error',
+        text: formatFirebaseAuthErrorBn(error),
+      });
+    }
+  }, [authUser, buildCurrentPayload]);
 
   const handleTabChange = useCallback((tab: AppTab) => {
     setActiveTab(tab);
@@ -317,9 +601,44 @@ export default function App() {
         onTabChange={handleTabChange}
         madrasaName={settings.madrasaName}
         onMadrasaNameChange={handleMadrasaNameChange}
+        isFirebaseConfigured={isFirebaseConfigured}
+        authUser={
+          authUser
+            ? {
+                uid: authUser.uid,
+                displayName: authUser.displayName,
+                email: authUser.email,
+                photoURL: authUser.photoURL,
+              }
+            : null
+        }
+        authLoading={authLoading}
+        syncStatus={syncStatus}
+        onGoogleLogin={() => void handleGoogleLogin()}
+        onLogout={() => void handleLogout()}
       />
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
+        {cloudNotice && (
+          <div
+            role="status"
+            className="mb-4 flex items-start justify-between gap-3 rounded-xl border border-[#FCA5A5] bg-[#FEF2F2] px-3.5 py-2.5 text-xs sm:text-sm text-[#991B1B]"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#DC2626]" />
+              <span>{cloudNotice.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCloudNotice(null)}
+              aria-label="বার্তা বন্ধ করুন"
+              className="shrink-0 p-1 rounded-lg hover:bg-rose-100 text-[#991B1B] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {activeTab === 'teacher' ? (
           <TeacherView
             students={students}
@@ -333,6 +652,22 @@ export default function App() {
             onClearAllData={handleClearAllData}
             onRestoreBackup={handleRestoreBackup}
             onStartPractice={handleStartPractice}
+            isFirebaseConfigured={isFirebaseConfigured}
+            authUser={
+              authUser
+                ? {
+                    uid: authUser.uid,
+                    displayName: authUser.displayName,
+                    email: authUser.email,
+                    photoURL: authUser.photoURL,
+                  }
+                : null
+            }
+            authLoading={authLoading}
+            syncStatus={syncStatus}
+            lastSyncedAt={lastSyncedAt}
+            onGoogleLogin={() => void handleGoogleLogin()}
+            onManualSync={() => void handleManualSync()}
           />
         ) : (
           <StudentView

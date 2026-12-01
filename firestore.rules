@@ -1,0 +1,106 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidProfile(profile, userId) {
+      return profile is map
+        && profile.keys().hasAll(['uid', 'lastLoginAt', 'updatedAt'])
+        && profile.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'lastLoginAt', 'updatedAt'])
+        && profile.uid is string
+        && profile.uid == userId
+        && profile.uid == request.auth.uid
+        && profile.lastLoginAt is string && profile.lastLoginAt.size() <= 64
+        && profile.updatedAt is string && profile.updatedAt.size() <= 64
+        && (!('displayName' in profile) || profile.displayName == null || (profile.displayName is string && profile.displayName.size() <= 200))
+        && (!('email' in profile) || profile.email == null || (profile.email is string && profile.email.size() <= 200))
+        && (!('photoURL' in profile) || profile.photoURL == null || (profile.photoURL is string && profile.photoURL.size() <= 1024));
+    }
+
+    function isValidSettings(settings) {
+      return settings is map
+        && settings.keys().hasAll(['madrasaName', 'teacherName'])
+        && settings.keys().hasOnly(['madrasaName', 'teacherName', 'includeAppSignature'])
+        && settings.madrasaName is string && settings.madrasaName.size() <= 200
+        && settings.teacherName is string && settings.teacherName.size() <= 200
+        && (!('includeAppSignature' in settings) || settings.includeAppSignature is bool);
+    }
+
+    function isValidPersonalKhatam(khatam) {
+      return khatam is map
+        && khatam.keys().hasAll(['currentSurahId', 'currentAyah', 'hasStarted', 'goalMode', 'dailyAyahGoal', 'weeklyAyahGoal', 'dailyLog', 'history', 'updatedAt'])
+        && khatam.keys().hasOnly(['readerName', 'currentSurahId', 'currentAyah', 'hasStarted', 'goalMode', 'dailyAyahGoal', 'weeklyAyahGoal', 'dailyLog', 'history', 'updatedAt'])
+        && (!('readerName' in khatam) || (khatam.readerName is string && khatam.readerName.size() <= 200))
+        && khatam.currentSurahId is int && khatam.currentSurahId >= 1 && khatam.currentSurahId <= 114
+        && khatam.currentAyah is int && khatam.currentAyah >= 0 && khatam.currentAyah <= 300
+        && khatam.hasStarted is bool
+        && khatam.goalMode in ['daily', 'weekly']
+        && khatam.dailyAyahGoal is int && khatam.dailyAyahGoal >= 1 && khatam.dailyAyahGoal <= 6236
+        && khatam.weeklyAyahGoal is int && khatam.weeklyAyahGoal >= 1 && khatam.weeklyAyahGoal <= 6236
+        && khatam.dailyLog is map
+        && khatam.history is list && khatam.history.size() <= 120
+        && (khatam.history.size() == 0 || (khatam.history[0] is map && 'id' in khatam.history[0] && khatam.history[0].id is string && khatam.history[0].id.size() <= 128))
+        && khatam.updatedAt is string && khatam.updatedAt.size() <= 64;
+    }
+
+    function isValidUserCloudDoc(data, userId) {
+      return data.keys().hasAll(['profile', 'settings', 'students', 'records', 'activeStudentId'])
+        && data.keys().hasOnly(['profile', 'settings', 'students', 'records', 'activeStudentId', 'personalKhatam'])
+        && isValidProfile(data.profile, userId)
+        && isValidSettings(data.settings)
+        && data.students is list && data.students.size() <= 500
+        && (data.students.size() == 0 || (data.students[0] is map && 'id' in data.students[0] && data.students[0].id is string && data.students[0].id.size() <= 128))
+        && data.records is list && data.records.size() <= 500
+        && (data.records.size() == 0 || (data.records[0] is map && 'id' in data.records[0] && data.records[0].id is string && data.records[0].id.size() <= 128))
+        && data.activeStudentId is string && data.activeStudentId.size() <= 128
+        && (!('personalKhatam' in data) || isValidPersonalKhatam(data.personalKhatam));
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserCloudDoc(incoming(), userId);
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserCloudDoc(incoming(), userId)
+        && incoming().profile.uid == existing().profile.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'profile',
+          'settings',
+          'students',
+          'records',
+          'activeStudentId',
+          'personalKhatam'
+        ]);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+  }
+}

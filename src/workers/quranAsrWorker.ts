@@ -7,13 +7,15 @@ env.allowLocalModels = false;
 env.useBrowserCache = true;
 env.useWasmCache = true;
 
-// Keep ONNX WASM threads safe on static hosts without Cross-Origin Isolation headers
+// Keep ONNX WASM threads safe on static hosts and load heavy .wasm runtime from jsDelivr CDN
 const onnxWasm = (
   env.backends as unknown as {
-    onnx?: { wasm?: { numThreads?: number; proxy?: boolean } };
+    onnx?: { wasm?: { numThreads?: number; proxy?: boolean; wasmPaths?: string } };
   }
 )?.onnx?.wasm;
 if (onnxWasm) {
+  onnxWasm.wasmPaths =
+    'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/';
   const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2;
   onnxWasm.numThreads =
     typeof self !== 'undefined' && self.crossOriginIsolated ? Math.min(4, hw) : 1;

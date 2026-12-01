@@ -6,14 +6,17 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
+  Cloud,
   Copy,
   Download,
+  Loader2,
   MessageCircle,
   Minus,
   Pencil,
   Phone,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Settings,
   Trash2,
@@ -34,6 +37,7 @@ import {
   SABAK_TYPE_LABELS,
   toBnDigits,
 } from '../utils/bangla';
+import type { AuthUserSummary, CloudSyncStatus } from './Header';
 import { ProgressChart } from './ProgressChart';
 import type { PracticePreset } from './StudentView';
 
@@ -56,6 +60,13 @@ interface TeacherViewProps {
     personalKhatam?: PersonalKhatamState;
   }) => void;
   onStartPractice: (preset: PracticePreset) => void;
+  isFirebaseConfigured?: boolean;
+  authUser?: AuthUserSummary | null;
+  authLoading?: boolean;
+  syncStatus?: CloudSyncStatus;
+  lastSyncedAt?: string | null;
+  onGoogleLogin?: () => void;
+  onManualSync?: () => void;
 }
 
 export function TeacherView({
@@ -70,6 +81,13 @@ export function TeacherView({
   onClearAllData,
   onRestoreBackup,
   onStartPractice,
+  isFirebaseConfigured = false,
+  authUser = null,
+  authLoading = false,
+  syncStatus = 'idle',
+  lastSyncedAt = null,
+  onGoogleLogin,
+  onManualSync,
 }: TeacherViewProps) {
   const [filter, setFilter] = useState<DashboardFilter>('all');
   const [selectedStudentId, setSelectedStudentId] = useState<string>(students[0]?.id ?? '');
@@ -899,6 +917,86 @@ export function TeacherView({
                 <span className="text-xs text-[#476357]">রিপোর্টে অ্যাপের লিংক যুক্ত রাখুন</span>
               </label>
             </div>
+
+            {/* Optional Cloud Sync inside Madrasa & Teacher Settings */}
+            {isFirebaseConfigured && (
+              <div className="pt-3.5 border-t border-[#E8F0EC] space-y-2.5">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[#0B3D2E]">
+                  <Cloud className="w-3.5 h-3.5 text-[#B88A2E]" />
+                  <span>ক্লাউড সিঙ্ক (Google অ্যাকাউন্ট)</span>
+                </div>
+
+                {!authUser ? (
+                  <div className="p-3 rounded-xl bg-[#F7FAF8] border border-[#DDE7E2] space-y-2.5">
+                    <p className="text-xs text-[#476357] leading-relaxed">
+                      আপনার সবক ও ছাত্র তালিকা ক্লাউডে নিরাপদ রাখতে এবং অন্য ফোনে পেতে Google দিয়ে লগইন করুন।
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onGoogleLogin}
+                      disabled={authLoading}
+                      className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                    >
+                      {authLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E8C56E]" />
+                      ) : (
+                        <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 shrink-0" aria-hidden="true">
+                          <path
+                            fill="#EA4335"
+                            d="M12 10.2v3.9h5.5c-.24 1.25-.96 2.31-2.04 3.02l3.3 2.56c1.92-1.77 3.04-4.38 3.04-7.48 0-.72-.06-1.41-.19-2.08H12z"
+                          />
+                          <path
+                            fill="#34A853"
+                            d="M12 22c2.7 0 4.96-.9 6.62-2.42l-3.3-2.56c-.91.61-2.08.98-3.32.98-2.55 0-4.71-1.72-5.48-4.04H3.1v2.64A9.99 9.99 0 0 0 12 22z"
+                          />
+                          <path
+                            fill="#4A90E2"
+                            d="M6.52 13.96A5.98 5.98 0 0 1 6.2 12c0-.68.12-1.34.32-1.96V7.4H3.1A9.99 9.99 0 0 0 2 12c0 1.61.39 3.13 1.1 4.6l3.42-2.64z"
+                          />
+                          <path
+                            fill="#FBBC05"
+                            d="M12 6c1.47 0 2.79.5 3.83 1.5l2.87-2.87C16.95 2.99 14.7 2 12 2A9.99 9.99 0 0 0 3.1 7.4l3.42 2.64C7.29 7.72 9.45 6 12 6z"
+                          />
+                        </svg>
+                      )}
+                      <span>Google দিয়ে লগইন করুন</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-xl bg-[#F4F8F5] border border-[#D4E2DB] space-y-2">
+                    <p className="text-xs font-semibold text-[#0B3D2E] break-all">
+                      ক্লাউড সিঙ্ক চালু আছে ({authUser.email || authUser.displayName || 'লগইনকৃত'})
+                    </p>
+                    <p className="text-[11px] text-[#556E63]">
+                      সর্বশেষ সিঙ্ক:{' '}
+                      {syncStatus === 'syncing'
+                        ? 'সিঙ্ক হচ্ছে...'
+                        : lastSyncedAt
+                          ? new Date(lastSyncedAt).toLocaleString('bn-BD', {
+                              day: 'numeric',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })
+                          : 'সম্পন্ন'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onManualSync}
+                      disabled={syncStatus === 'syncing'}
+                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-[#BFD0C7] bg-white hover:bg-[#EDF4F0] disabled:opacity-60 text-[#0B3D2E] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      {syncStatus === 'syncing' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>এখনই সিঙ্ক করুন</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Backup & Restore + Clear Demo Data */}
             <div className="pt-3.5 border-t border-[#E8F0EC] space-y-2.5">

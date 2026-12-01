@@ -353,7 +353,7 @@ export async function generateCertificatePngBlob(
 
   ctx.fillStyle = '#E8D7A8';
   ctx.font = `600 25px ${sansFont}`;
-  ctx.fillText('ফ্রি উদ্যোগ: Dinora Tech (Dinora) · tech.deenora.app', width / 2, footerY + 50);
+  ctx.fillText('হিফজ এআই উস্তাদ · Deenora Tech (tech.deenora.app)', width / 2, footerY + 50);
 
   return await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(

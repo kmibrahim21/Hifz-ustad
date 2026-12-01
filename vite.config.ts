@@ -27,6 +27,29 @@ export default defineConfig(() => {
           }
         },
       },
+      {
+        name: 'prune-oversized-wasm-for-cloudflare',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distAssetsDir = path.resolve(__dirname, 'dist', 'assets');
+          if (!fs.existsSync(distAssetsDir)) {
+            return;
+          }
+          const maxBytes = 20 * 1024 * 1024;
+          for (const entry of fs.readdirSync(distAssetsDir)) {
+            if (entry.endsWith('.wasm')) {
+              const filePath = path.join(distAssetsDir, entry);
+              const stat = fs.statSync(filePath);
+              if (stat.isFile() && stat.size > maxBytes) {
+                fs.rmSync(filePath, {force: true});
+              }
+            }
+          }
+        },
+      },
     ],
     resolve: {
       alias: {
