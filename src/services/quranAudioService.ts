@@ -89,7 +89,7 @@ export function stopQuranAudio(): void {
   }
 }
 
-function speakArabicFallback(arabicText: string): Promise<void> {
+function speakArabicFallback(arabicText: string, rate = 0.78): Promise<void> {
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window) || !arabicText.trim()) {
       resolve();
@@ -99,7 +99,7 @@ function speakArabicFallback(arabicText: string): Promise<void> {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(arabicText);
       utter.lang = 'ar-SA';
-      utter.rate = 0.78;
+      utter.rate = rate;
       utter.pitch = 1;
       const voices = window.speechSynthesis.getVoices();
       const arabicVoice = voices.find((v) => v.lang.toLowerCase().startsWith('ar'));
@@ -217,15 +217,15 @@ export async function playQuranAyahAudio(
 }
 
 /**
- * Pronounces the spoken (wrong/harakat) Arabic word via Arabic SpeechSynthesis
- * so the student can hear the contrast against the correct Qari word.
+ * Pronounces a single Arabic word slowly and clearly via Arabic SpeechSynthesis
+ * so the student can hear the exact word with zero neighboring-word bleed.
  */
-export async function playArabicSpokenWord(arabicText: string): Promise<void> {
+export async function playArabicSpokenWord(arabicText: string, rate = 0.72): Promise<void> {
   stopQuranAudio();
   const token = playToken;
   if (!arabicText.trim()) return;
   if (token === playToken) {
-    await speakArabicFallback(arabicText.trim());
+    await speakArabicFallback(arabicText.trim(), rate);
   }
 }
 

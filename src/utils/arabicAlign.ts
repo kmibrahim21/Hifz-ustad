@@ -844,7 +844,7 @@ function isLeadingBismillahMatch(tokens: string[]): boolean {
 export function evaluateRecitationDeterministic(
   targetAyahs: QuranAyah[],
   transcribedArabic: string,
-  source: 'quran-ai' | 'offline' | 'gemini' | 'whisper-harakat' = 'offline',
+  source: RecitationEvaluation['source'] = 'offline',
   optionsOrAllowBismillah?:
     | boolean
     | {
@@ -1424,5 +1424,182 @@ export function buildAcousticAnalysis(input: AcousticMetricsInput): AcousticAnal
     usedWebAudio: input.usedWebAudio,
     summaryBn,
     tipsBn,
+  };
+}
+
+export interface DiffCharItem {
+  char: string;
+  isDiff: boolean;
+}
+
+export interface WordLetterDiff {
+  expectedChars: DiffCharItem[];
+  spokenChars: DiffCharItem[];
+  explanationBn: string;
+}
+
+const ARABIC_LETTER_NAME_BN: Record<string, string> = {
+  '\u0627': 'আলিফ',
+  '\u0621': 'হামযা',
+  '\u0628': 'বা',
+  '\u062A': 'তা',
+  '\u062B': 'ছা',
+  '\u062C': 'জীম',
+  '\u062D': 'বড় হা',
+  '\u062E': 'খ',
+  '\u062F': 'দাল',
+  '\u0630': 'যাল',
+  '\u0631': 'রা',
+  '\u0632': 'যা',
+  '\u0633': 'সীন',
+  '\u0634': 'শীন',
+  '\u0635': 'ছোয়াদ',
+  '\u0636': 'দোয়াদ',
+  '\u0637': 'ত্বোয়া',
+  '\u0638': 'যোয়া',
+  '\u0639': 'আইন',
+  '\u063A': 'গইন',
+  '\u0641': 'ফা',
+  '\u0642': 'ক্বফ',
+  '\u0643': 'কাফ',
+  '\u0644': 'লাম',
+  '\u0645': 'মীম',
+  '\u0646': 'নূন',
+  '\u0647': 'হা',
+  '\u0648': 'ওয়াও',
+  '\u064A': 'ইয়া',
+};
+
+function formatArabicLetterBn(ch: string): string {
+  const name = ARABIC_LETTER_NAME_BN[ch];
+  return name ? `‘${ch}’ (${name})` : `‘${ch}’`;
+}
+
+/**
+ * Aligns normalized Arabic characters of expectedRaw and spokenRaw via exact Levenshtein backtracking
+ * and returns character-level diff highlights plus a concise, specific Bangla mistake explanation.
+ */
+export function buildWordLetterDiff(
+  expectedRaw: string,
+  spokenRaw = '',
+  status?: EvaluatedWord['status'],
+  harakatNoteBn?: string,
+): WordLetterDiff {
+  const expLetters = Array.from(normalizeArabicWord(expectedRaw));
+  const spkLetters = Array.from(normalizeArabicWord(spokenRaw));
+
+  if (status === 'missed' || spkLetters.length === 0) {
+    return {
+      expectedChars: expLetters.map((char) => ({ char, isDiff: true })),
+      spokenChars: [],
+      explanationBn: 'এই শব্দটি তিলাওয়াতে ছুটে গেছে।',
+    };
+  }
+
+  if (status === 'repeated') {
+    return {
+      expectedChars: expLetters.map((char) => ({ char, isDiff: false })),
+      spokenChars: spkLetters.map((char) => ({ char, isDiff: false })),
+      explanationBn: 'এই শব্দটি পরপর দুইবার (পুনরাবৃত্তি) পড়া হয়েছে।',
+    };
+  }
+
+  const m = expLetters.length;
+  const n = spkLetters.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = expLetters[i - 1] === spkLetters[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+    }
+  }
+
+  const expectedChars: DiffCharItem[] = [];
+  const spokenChars: DiffCharItem[] = [];
+  const substitutions: Array<{ exp: string; spk: string }> = [];
+  const deletedChars: string[] = [];
+  const insertedChars: string[] = [];
+
+  let i = m;
+  let j = n;
+  while (i > 0 || j > 0) {
+    if (i > 0 && j > 0 && expLetters[i - 1] === spkLetters[j - 1] && dp[i][j] === dp[i - 1][j - 1]) {
+      expectedChars.push({ char: expLetters[i - 1], isDiff: false });
+      spokenChars.push({ char: spkLetters[j - 1], isDiff: false });
+      i--;
+      j--;
+    } else if (i > 0 && j > 0 && dp[i][j] === dp[i - 1][j - 1] + 1) {
+      expectedChars.push({ char: expLetters[i - 1], isDiff: true });
+      spokenChars.push({ char: spkLetters[j - 1], isDiff: true });
+      substitutions.push({ exp: expLetters[i - 1], spk: spkLetters[j - 1] });
+      i--;
+      j--;
+    } else if (i > 0 && dp[i][j] === dp[i - 1][j] + 1) {
+      expectedChars.push({ char: expLetters[i - 1], isDiff: true });
+      deletedChars.push(expLetters[i - 1]);
+      i--;
+    } else {
+      spokenChars.push({ char: spkLetters[j - 1], isDiff: true });
+      insertedChars.push(spkLetters[j - 1]);
+      j--;
+    }
+  }
+
+  expectedChars.reverse();
+  spokenChars.reverse();
+  substitutions.reverse();
+  deletedChars.reverse();
+  insertedChars.reverse();
+
+  if (status === 'harakat') {
+    return {
+      expectedChars,
+      spokenChars,
+      explanationBn: harakatNoteBn
+        ? `হরকতের ভুল: ${harakatNoteBn} শোনা গেছে।`
+        : 'শব্দটির হরকত (যবর/যের/পেশ) ভিন্ন শোনা গেছে।',
+    };
+  }
+
+  let explanationBn = 'মাশাআল্লাহ! শব্দটি সঠিকভাবে পড়া হয়েছে।';
+
+  if (substitutions.length > 0 && deletedChars.length === 0 && insertedChars.length === 0) {
+    if (substitutions.length === 1) {
+      const s = substitutions[0];
+      explanationBn = `${formatArabicLetterBn(s.exp)}-এর বদলে ${formatArabicLetterBn(s.spk)} শোনা গেছে।`;
+    } else if (substitutions.length === 2) {
+      const [s1, s2] = substitutions;
+      explanationBn = `${formatArabicLetterBn(s1.exp)}-এর বদলে ${formatArabicLetterBn(s1.spk)} এবং ${formatArabicLetterBn(s2.exp)}-এর বদলে ${formatArabicLetterBn(s2.spk)} শোনা গেছে।`;
+    } else {
+      explanationBn = `শব্দটিতে ${toBnDigits(substitutions.length)}টি অক্ষর ভিন্ন শোনা গেছে।`;
+    }
+  } else if (deletedChars.length > 0 && substitutions.length === 0 && insertedChars.length === 0) {
+    explanationBn =
+      deletedChars.length === 1
+        ? `শব্দটিতে ১টি অক্ষর ${formatArabicLetterBn(deletedChars[0])} বাদ পড়েছে।`
+        : `শব্দটিতে ${toBnDigits(deletedChars.length)}টি অক্ষর বাদ পড়েছে।`;
+  } else if (insertedChars.length > 0 && substitutions.length === 0 && deletedChars.length === 0) {
+    explanationBn =
+      insertedChars.length === 1
+        ? `শব্দটিতে অতিরিক্ত ১টি অক্ষর ${formatArabicLetterBn(insertedChars[0])} যোগ হয়েছে।`
+        : `শব্দটিতে অতিরিক্ত ${toBnDigits(insertedChars.length)}টি অক্ষর যোগ হয়েছে।`;
+  } else if (substitutions.length > 0 || deletedChars.length > 0 || insertedChars.length > 0) {
+    if (substitutions.length > 0) {
+      const s = substitutions[0];
+      explanationBn = `${formatArabicLetterBn(s.exp)}-এর বদলে ${formatArabicLetterBn(s.spk)} শোনা গেছে এবং অক্ষরের সংখ্যাও ভিন্ন ছিল।`;
+    } else {
+      explanationBn = `শব্দটিতে ${toBnDigits(deletedChars.length)}টি অক্ষর বাদ পড়েছে ও ${toBnDigits(insertedChars.length)}টি অতিরিক্ত অক্ষর যোগ হয়েছে।`;
+    }
+  } else if (status === 'wrong') {
+    explanationBn = 'শব্দটির উচ্চারণ মূল আয়াতের সাথে মেলেনি।';
+  }
+
+  return {
+    expectedChars,
+    spokenChars,
+    explanationBn,
   };
 }

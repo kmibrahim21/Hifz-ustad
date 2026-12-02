@@ -82,7 +82,7 @@ export interface RecitationEvaluation {
   tajweedHints: TajweedHint[];
   makhrajHints?: MakhrajHint[];
   overallFeedbackBn: string;
-  source: 'quran-ai' | 'offline' | 'gemini' | 'whisper-harakat';
+  source: 'cloud' | 'quran-ai' | 'offline' | 'gemini' | 'whisper-harakat';
   weakAyahNumbers: number[];
   acoustic?: AcousticAnalysis;
   userAudioUrl?: string;

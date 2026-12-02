@@ -47,7 +47,8 @@ import {
   getWhisperState,
   QuranWhisperLiveSession,
 } from '../services/quranWhisperService';
-import { decodeBlobTo16kMonoFloat32 } from '../utils/audioResample';
+import { decodeBlobTo16kMonoFloat32, trimSilencePcm16k } from '../utils/audioResample';
+import { transcribeViaCloudApi } from '../services/cloudTranscribeService';
 import type {
   KhatamGoalMode,
   PersonalKhatamState,
@@ -892,6 +893,18 @@ export function StudentView({
     setErrorMsg('');
     setSuggestOfflineAi(false);
 
+    const buildAcousticIfRecorded = (spokenWordCount: number, durationSec: number) =>
+      recordingStartMsRef.current > 0
+        ? buildAcousticAnalysis({
+            durationSeconds: durationSec,
+            activeVoiceSeconds: activeVoiceMsRef.current / 1000,
+            longestStretchSeconds: longestStretchMsRef.current / 1000,
+            usedWebAudio: usedWebAudioRef.current,
+            spokenWordCount,
+            targetAyahs: displayedAyahs,
+          })
+        : undefined;
+
     try {
       const cleanTranscript = browserTranscript.trim();
       const durationSec =
@@ -902,11 +915,34 @@ export function StudentView({
       const allowLeadingBismillah =
         ayahFrom === 1 && selectedSurahId !== 1 && selectedSurahId !== 9;
 
-      // Path A: অফলাইন এআই মোড — on-device model prepared silently in the background
+      // Path 0: Manual Arabic text input (no mic recording)
+      if (
+        recordingStartMsRef.current === 0 &&
+        cleanTranscript.length > 0 &&
+        splitArabicWords(cleanTranscript).length > 0
+      ) {
+        const hasExplicitManualHarakat = /[\u064E-\u0650]/.test(cleanTranscript);
+        const result = evaluateRecitationDeterministic(
+          displayedAyahs,
+          cleanTranscript,
+          'offline',
+          {
+            checkHarakat: hasExplicitManualHarakat,
+            allowLeadingBismillah,
+          },
+        );
+        applyEvaluation(result);
+        setSubmitted(false);
+        setIsEvaluating(false);
+        return;
+      }
+
+      // Path A: অফলাইন এআই মোড — 100% local on-device model (never calls /api/transcribe)
       if (useOfflineAi && audioBlob && audioBlob.size > 400 && !cleanTranscript) {
         try {
-          const pcm16k = await decodeBlobTo16kMonoFloat32(audioBlob);
+          const rawPcm16k = await decodeBlobTo16kMonoFloat32(audioBlob);
           if (sessionId !== evalSessionIdRef.current) return;
+          const { trimmed: pcm16k } = trimSilencePcm16k(rawPcm16k);
           if (pcm16k.length < 1600) {
             setErrorMsg('কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন।');
             setIsEvaluating(false);
@@ -939,16 +975,7 @@ export function StudentView({
           );
           result.userAudioUrl = audioUrl;
           result.userAudioDurationSec = Number((pcm16k.length / 16000).toFixed(1));
-          if (recordingStartMsRef.current > 0) {
-            result.acoustic = buildAcousticAnalysis({
-              durationSeconds: durationSec,
-              activeVoiceSeconds: activeVoiceMsRef.current / 1000,
-              longestStretchSeconds: longestStretchMsRef.current / 1000,
-              usedWebAudio: usedWebAudioRef.current,
-              spokenWordCount: quranAiWords.length,
-              targetAyahs: displayedAyahs,
-            });
-          }
+          result.acoustic = buildAcousticIfRecorded(quranAiWords.length, durationSec);
           applyEvaluation(result);
           setSubmitted(false);
           setIsEvaluating(false);
@@ -963,10 +990,136 @@ export function StudentView({
         }
       }
 
-      // Path B: নরমাল মোড or manual Arabic text
+      // Path B: নরমাল মোড — 4-tier automatic fallback chain (Groq -> Wit.ai -> Cloudflare AI -> Browser / On-Device)
+      if (!useOfflineAi && audioBlob && audioBlob.size > 400) {
+        let trimmedPcm16k: Float32Array | null = null;
+        try {
+          const rawPcm16k = await decodeBlobTo16kMonoFloat32(audioBlob);
+          if (sessionId !== evalSessionIdRef.current) return;
+          const { trimmed } = trimSilencePcm16k(rawPcm16k);
+          trimmedPcm16k = trimmed;
+        } catch {
+          trimmedPcm16k = null;
+        }
+
+        if (trimmedPcm16k && trimmedPcm16k.length < 1600) {
+          if (!cleanTranscript || splitArabicWords(cleanTranscript).length === 0) {
+            setErrorMsg('কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন।');
+            setIsEvaluating(false);
+            return;
+          }
+        }
+
+        if (trimmedPcm16k && trimmedPcm16k.length >= 1600) {
+          const wavBlob = encodePcm16kToWavBlob(trimmedPcm16k);
+          const audioUrl = URL.createObjectURL(wavBlob);
+          registerRecordedPcm16k(audioUrl, trimmedPcm16k);
+          const audioDurationSec = Number((trimmedPcm16k.length / 16000).toFixed(1));
+
+          const releaseAudioUrl = () => {
+            unregisterRecordedPcm16k(audioUrl);
+            URL.revokeObjectURL(audioUrl);
+          };
+
+          // Tiers 1–3: Server-side cloud transcription (/api/transcribe) when online
+          if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+            const cloudResult = await transcribeViaCloudApi(wavBlob, 15000);
+            if (sessionId !== evalSessionIdRef.current) {
+              releaseAudioUrl();
+              return;
+            }
+            if (cloudResult && splitArabicWords(cloudResult.text).length > 0) {
+              const cloudWords = splitArabicWords(cloudResult.text);
+              const spokenWordRanges = alignSpokenWordsToPcmRanges(trimmedPcm16k, cloudWords);
+              const result = evaluateRecitationDeterministic(
+                displayedAyahs,
+                cloudResult.text,
+                'cloud',
+                {
+                  spokenWordRanges,
+                  allowLeadingBismillah,
+                },
+              );
+              result.userAudioUrl = audioUrl;
+              result.userAudioDurationSec = audioDurationSec;
+              result.acoustic = buildAcousticIfRecorded(cloudWords.length, durationSec);
+              applyEvaluation(result);
+              setSubmitted(false);
+              setIsEvaluating(false);
+              return;
+            }
+          }
+
+          // Tier 4a: Use browser speech transcript if already captured
+          if (cleanTranscript.length > 0 && splitArabicWords(cleanTranscript).length > 0) {
+            const transcriptWords = splitArabicWords(cleanTranscript);
+            const spokenWordRanges = alignSpokenWordsToPcmRanges(trimmedPcm16k, transcriptWords);
+            const result = evaluateRecitationDeterministic(
+              displayedAyahs,
+              cleanTranscript,
+              'offline',
+              {
+                spokenWordRanges,
+                allowLeadingBismillah,
+              },
+            );
+            result.userAudioUrl = audioUrl;
+            result.userAudioDurationSec = audioDurationSec;
+            result.acoustic = buildAcousticIfRecorded(transcriptWords.length, durationSec);
+            applyEvaluation(result);
+            setSubmitted(false);
+            setIsEvaluating(false);
+            return;
+          }
+
+          // Tier 4b: Silently run on-device AI worker on the already-recorded PCM so recitation is never lost
+          try {
+            const localArabic = (await transcribeWithQuranAiWorker(trimmedPcm16k)).trim();
+            if (sessionId !== evalSessionIdRef.current) {
+              releaseAudioUrl();
+              return;
+            }
+            const localWords = splitArabicWords(localArabic);
+            if (localArabic && localWords.length > 0) {
+              const spokenWordRanges = alignSpokenWordsToPcmRanges(trimmedPcm16k, localWords);
+              const result = evaluateRecitationDeterministic(
+                displayedAyahs,
+                localArabic,
+                'quran-ai',
+                {
+                  checkHarakat: true,
+                  spokenWordRanges,
+                  allowLeadingBismillah,
+                },
+              );
+              result.userAudioUrl = audioUrl;
+              result.userAudioDurationSec = audioDurationSec;
+              result.acoustic = buildAcousticIfRecorded(localWords.length, durationSec);
+              applyEvaluation(result);
+              setSubmitted(false);
+              setIsEvaluating(false);
+              return;
+            }
+            releaseAudioUrl();
+            setErrorMsg('কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন।');
+            setIsEvaluating(false);
+            return;
+          } catch {
+            releaseAudioUrl();
+            if (sessionId !== evalSessionIdRef.current) return;
+            setErrorMsg(
+              'এই মুহূর্তে তিলাওয়াত যাচাই করা যায়নি। সংযোগ পরীক্ষা করে আবার চেষ্টা করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+            );
+            setSuggestOfflineAi(true);
+            setShowManualInput(true);
+            setIsEvaluating(false);
+            return;
+          }
+        }
+      }
+
+      // Path C: Browser transcript fallback (when MediaRecorder wasn't supported)
       if (cleanTranscript.length > 0 && splitArabicWords(cleanTranscript).length > 0) {
-        const isManualText = recordingStartMsRef.current === 0;
-        const hasExplicitManualHarakat = isManualText && /[\u064E-\u0650]/.test(cleanTranscript);
         const audioPayload = await buildAudioPayloadForTranscript(audioBlob, cleanTranscript);
         if (sessionId !== evalSessionIdRef.current) return;
         const result = evaluateRecitationDeterministic(
@@ -974,7 +1127,6 @@ export function StudentView({
           cleanTranscript,
           'offline',
           {
-            checkHarakat: hasExplicitManualHarakat,
             spokenWordRanges: audioPayload.spokenWordRanges,
             allowLeadingBismillah,
           },
@@ -983,42 +1135,25 @@ export function StudentView({
           result.userAudioUrl = audioPayload.userAudioUrl;
           result.userAudioDurationSec = audioPayload.userAudioDurationSec;
         }
-        if (recordingStartMsRef.current > 0) {
-          result.acoustic = buildAcousticAnalysis({
-            durationSeconds: durationSec,
-            activeVoiceSeconds: activeVoiceMsRef.current / 1000,
-            longestStretchSeconds: longestStretchMsRef.current / 1000,
-            usedWebAudio: usedWebAudioRef.current,
-            spokenWordCount: splitArabicWords(cleanTranscript).length,
-            targetAyahs: displayedAyahs,
-          });
-        }
+        result.acoustic = buildAcousticIfRecorded(
+          splitArabicWords(cleanTranscript).length,
+          durationSec,
+        );
         applyEvaluation(result);
         setSubmitted(false);
         setIsEvaluating(false);
         return;
       }
 
-      // Clean non-technical fallback when normal mode produced no Arabic transcript
-      const win = window as unknown as {
-        SpeechRecognition?: unknown;
-        webkitSpeechRecognition?: unknown;
-      };
-      const hasSpeechApi = Boolean(win.SpeechRecognition || win.webkitSpeechRecognition);
+      // Clean non-technical fallback when no Arabic transcript was captured
       const errCode = speechErrorRef.current;
-
       if (errCode === 'audio-capture' || errCode === 'not-allowed' || errCode === 'service-not-allowed') {
         setErrorMsg(
           'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
         );
-      } else if (
-        !hasSpeechApi ||
-        errCode === 'network' ||
-        hadVoiceActivityRef.current ||
-        activeVoiceMsRef.current >= 400
-      ) {
+      } else if (hadVoiceActivityRef.current || activeVoiceMsRef.current >= 400) {
         setErrorMsg(
-          'এই ডিভাইসে নরমাল মোডে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে অফলাইন এআই মোড ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+          'এই মুহূর্তে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
         );
         setSuggestOfflineAi(true);
       } else {
@@ -1033,7 +1168,7 @@ export function StudentView({
         );
       } else {
         setErrorMsg(
-          'এই ডিভাইসে নরমাল মোডে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে অফলাইন এআই মোড ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+          'এই মুহূর্তে তিলাওয়াত যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
         );
         setSuggestOfflineAi(true);
       }
@@ -1045,16 +1180,16 @@ export function StudentView({
     }
   };
 
-  const startMediaRecorderFallback = async (): Promise<boolean> => {
+  const startMediaRecorderFallback = async (): Promise<'ok' | 'denied' | 'unsupported'> => {
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices?.getUserMedia ||
       typeof MediaRecorder === 'undefined'
     ) {
-      return false;
+      return 'unsupported';
     }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      return true;
+      return 'ok';
     }
 
     try {
@@ -1063,7 +1198,7 @@ export function StudentView({
       });
       if (manualStopRef.current) {
         stream.getTracks().forEach((t) => t.stop());
-        return false;
+        return 'unsupported';
       }
       mediaStreamRef.current = stream;
 
@@ -1096,9 +1231,17 @@ export function StudentView({
           setRecordingSeconds((s) => s + 1);
         }, 1000);
       }
-      return true;
-    } catch {
-      return false;
+      return 'ok';
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        (err.name === 'NotAllowedError' ||
+          err.name === 'PermissionDeniedError' ||
+          err.name === 'NotFoundError')
+      ) {
+        return 'denied';
+      }
+      return 'unsupported';
     }
   };
 
@@ -1335,15 +1478,15 @@ export function StudentView({
       }
     };
 
-    // 0. অফলাইন এআই মোড: record audio via MediaRecorder while model prepares silently in the background
+    // 0. অফলাইন এআই মোড: record audio via single-stream MediaRecorder while on-device model prepares silently
     if (engineMode === 'quran-ai') {
       setSuggestOfflineAi(false);
       if (getQuranAiState().status !== 'ready') {
         void loadQuranAiModel().catch(() => {});
       }
 
-      const recorded = await startMediaRecorderFallback();
-      if (recorded) return;
+      const recStatus = await startMediaRecorderFallback();
+      if (recStatus === 'ok') return;
 
       setErrorMsg(
         'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
@@ -1352,14 +1495,28 @@ export function StudentView({
       return;
     }
 
+    // 1. নরমাল মোড: record cleanly with a single MediaRecorder stream (+ shared visual voice level monitor)
+    //    No duplicate mic streams! On stop, sends compact 16kHz WAV to /api/transcribe with automatic Tier 4 fallback.
+    setSuggestOfflineAi(false);
+    const normalRecStatus = await startMediaRecorderFallback();
+    if (normalRecStatus === 'ok') {
+      return;
+    }
+    if (normalRecStatus === 'denied') {
+      setErrorMsg(
+        'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
+      );
+      setShowManualInput(true);
+      return;
+    }
+
+    // 2. Fallback for rare browsers without MediaRecorder: Browser SpeechRecognition (ar-SA)
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
       webkitSpeechRecognition?: new () => SpeechRecognitionLike;
     };
     const SpeechRecCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
 
-    // 1. Primary path (100% Free, No API Key, Unlimited): Browser SpeechRecognition (ar-SA)
-    // On mobile, continuous=false + clean 50ms auto-relaunch avoids Android Chrome's continuous interimResults stall.
     if (SpeechRecCtor) {
       try {
         setLiveCaptureMode('speech');
@@ -1368,7 +1525,7 @@ export function StudentView({
         let fastEmptyRestarts = 0;
         let sessionStartedAt = Date.now();
 
-        const switchFromSpeechToFallback = (errCode: string, activeRec?: SpeechRecognitionLike) => {
+        const abortSpeechSession = (errCode: string, activeRec?: SpeechRecognitionLike) => {
           if (switchedToFallback || manualStopRef.current) return;
           speechErrorRef.current = errCode;
           switchedToFallback = true;
@@ -1387,27 +1544,6 @@ export function StudentView({
           } catch {
             // ignore
           }
-          // Only fall back to recording if on-device AI is already ready; otherwise inform immediately
-          if (getQuranAiState().status === 'ready') {
-            usedOfflineAiFallbackRef.current = true;
-            void startMediaRecorderFallback().then((started) => {
-              if (!started && !manualStopRef.current) {
-                usedOfflineAiFallbackRef.current = false;
-                manualStopRef.current = true;
-                setIsRecording(false);
-                if (timerRef.current) {
-                  window.clearInterval(timerRef.current);
-                  timerRef.current = null;
-                }
-                setErrorMsg(
-                  'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
-                );
-                setShowManualInput(true);
-              }
-            });
-            return;
-          }
-
           manualStopRef.current = true;
           setIsRecording(false);
           if (timerRef.current) {
@@ -1420,7 +1556,7 @@ export function StudentView({
             );
           } else {
             setErrorMsg(
-              'এই ডিভাইসে নরমাল মোডে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে অফলাইন এআই মোড ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+              'এই ডিভাইসে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
             );
             setSuggestOfflineAi(true);
           }
@@ -1432,7 +1568,6 @@ export function StudentView({
           sessionStartedAt = Date.now();
           const rec = new SpeechRecCtor();
           rec.lang = 'ar-SA';
-          // Critical mobile fix: Android Chrome Web Speech frequently suppresses interimResults when continuous=true
           rec.continuous = !isMobileDevice;
           rec.interimResults = true;
 
@@ -1442,7 +1577,6 @@ export function StudentView({
           rec.onaudiostart = () => {
             setIsWebAudioActive(true);
             setVoiceLevel(18);
-            void startPassiveDesktopRecorder();
           };
 
           rec.onsoundstart = () => {
@@ -1461,10 +1595,6 @@ export function StudentView({
 
           rec.onresult = (event) => {
             fastEmptyRestarts = 0;
-            if (speechNoResultTimerRef.current) {
-              window.clearTimeout(speechNoResultTimerRef.current);
-              speechNoResultTimerRef.current = null;
-            }
             let interim = '';
             let currentFinal = '';
             for (let i = 0; i < event.results.length; i++) {
@@ -1498,58 +1628,27 @@ export function StudentView({
           rec.onerror = (ev) => {
             if (ev.error === 'no-speech') {
               setVoiceLevel(14);
-              if (!hadSpeechResultRef.current && getQuranAiState().status === 'ready') {
-                switchFromSpeechToFallback('no-speech', rec);
-              }
               return;
             }
-
             if (ev.error === 'not-allowed') {
-              speechErrorRef.current = 'not-allowed';
-              manualStopRef.current = true;
-              if (speechNoResultTimerRef.current) {
-                window.clearTimeout(speechNoResultTimerRef.current);
-                speechNoResultTimerRef.current = null;
-              }
-              stopWebAudioMonitor();
-              setErrorMsg(
-                'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
-              );
-              setShowManualInput(true);
-              setIsRecording(false);
-              if (timerRef.current) {
-                window.clearInterval(timerRef.current);
-                timerRef.current = null;
-              }
+              abortSpeechSession('not-allowed', rec);
               return;
             }
-
             if (ev.error === 'aborted') {
-              if (passiveRecorderActiveRef.current && !hadSpeechResultRef.current) {
-                disableConcurrentAudioRef.current = true;
-                void stopPassiveDesktopRecorder();
-              }
               fastEmptyRestarts++;
               const maxAbortedRestarts = isMobileDevice ? 4 : 2;
               if (fastEmptyRestarts >= maxAbortedRestarts && !hadSpeechResultRef.current) {
-                switchFromSpeechToFallback('aborted', rec);
+                abortSpeechSession('aborted', rec);
               }
               return;
             }
-
-            // Fatal SpeechRecognition errors (network / service-not-allowed / language-not-supported / audio-capture):
             if (
               ev.error === 'network' ||
               ev.error === 'service-not-allowed' ||
               ev.error === 'language-not-supported' ||
               ev.error === 'audio-capture'
             ) {
-              if (ev.error === 'audio-capture' && passiveRecorderActiveRef.current) {
-                disableConcurrentAudioRef.current = true;
-                void stopPassiveDesktopRecorder();
-                return;
-              }
-              switchFromSpeechToFallback(ev.error, rec);
+              abortSpeechSession(ev.error, rec);
             }
           };
 
@@ -1572,13 +1671,12 @@ export function StudentView({
 
             const maxFastRestarts = isMobileDevice ? 5 : 3;
             if (fastEmptyRestarts >= maxFastRestarts && !hadSpeechResultRef.current) {
-              switchFromSpeechToFallback(speechErrorRef.current || 'service-not-allowed', rec);
+              abortSpeechSession(speechErrorRef.current || 'service-not-allowed', rec);
               return;
             }
 
             if (!manualStopRef.current && !switchedToFallback) {
               if (isMobileDevice) {
-                // Brief pause avoids Android SpeechRecognizer InvalidStateError on immediate re-start
                 if (speechRestartTimerRef.current) {
                   window.clearTimeout(speechRestartTimerRef.current);
                 }
@@ -1587,14 +1685,14 @@ export function StudentView({
                   try {
                     launchRecognizer();
                   } catch {
-                    switchFromSpeechToFallback('service-not-allowed', rec);
+                    abortSpeechSession('service-not-allowed', rec);
                   }
                 }, 50);
               } else {
                 try {
                   launchRecognizer();
                 } catch {
-                  switchFromSpeechToFallback('service-not-allowed', rec);
+                  abortSpeechSession('service-not-allowed', rec);
                 }
               }
             }
@@ -1609,39 +1707,15 @@ export function StudentView({
         timerRef.current = window.setInterval(() => {
           setRecordingSeconds((s) => s + 1);
         }, 1000);
-
-        // If mobile SpeechRecognition stalls silently with 0 words for 4.5s and offline AI is ready, seamlessly fail over
-        if (isMobileDevice) {
-          speechNoResultTimerRef.current = window.setTimeout(() => {
-            speechNoResultTimerRef.current = null;
-            if (
-              !manualStopRef.current &&
-              !switchedToFallback &&
-              !hadSpeechResultRef.current &&
-              getQuranAiState().status === 'ready'
-            ) {
-              switchFromSpeechToFallback('no-speech', recognitionRef.current ?? undefined);
-            }
-          }, 4500);
-        }
         return;
       } catch {
-        // Fall through to fallback if SpeechRecognition constructor fails
+        // Fall through to manual input notice
       }
     }
 
-    // 2. If Web Speech API is unavailable: use offline AI if already ready, otherwise guide to Offline AI / manual input.
-    if (getQuranAiState().status === 'ready') {
-      usedOfflineAiFallbackRef.current = true;
-      const recorded = await startMediaRecorderFallback();
-      if (recorded) return;
-      usedOfflineAiFallbackRef.current = false;
-    }
-
     setErrorMsg(
-      'এই ডিভাইসে নরমাল মোডে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে অফলাইন এআই মোড ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+      'এই ডিভাইসে মাইক্রোফোন চালু করা যায়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
     );
-    setSuggestOfflineAi(true);
     setShowManualInput(true);
   };
 
