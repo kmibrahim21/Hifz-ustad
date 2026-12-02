@@ -16,12 +16,16 @@ import { toBnDigits } from './bangla';
 export function normalizeArabicWord(word: string): string {
   return (
     word
+      // Normalize Uthmani small high yeh (\u06E7, e.g. إِبۡرَٰهِـۧمَ / ٱلنَّبِيِّـۧنَ) -> standard yeh
+      .replace(/\u06E7/g, '\u064A')
       // Remove Quranic annotation signs, rub el hizb, sajdah, small high/low marks
       .replace(/[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640\u08D3-\u08FF]/g, '')
       // Remove punctuation & non-Arabic symbols
       .replace(/[^\u0621-\u064A\u0671]/g, '')
       // Normalize Alef Wasla, Alef with Hamza/Madda -> plain Alef
       .replace(/[\u0622\u0623\u0625\u0671]/g, '\u0627')
+      // Normalize Uthmani standalone Hamza + Alef (ءَا, e.g. ءَامَنُواْ / ءَادَمَ) -> plain Alef (matches آمنوا / آدم)
+      .replace(/\u0621\u0627/g, '\u0627')
       // Normalize Ya / Alef Maqsura
       .replace(/\u0649/g, '\u064A')
       // Normalize Teh Marbuta -> Heh
@@ -35,6 +39,50 @@ export function normalizeArabicWord(word: string): string {
 
 const _levBuf = new Uint16Array(128);
 
+function isUthmaniOrthographicEquivalent(
+  a: string,
+  b: string,
+  expectedHasDaggerAlif: boolean,
+): boolean {
+  // Accept Uthmani dagger-alif (\u0670) differences only when the Quranic word actually has \u0670
+  if (expectedHasDaggerAlif) {
+    const stripAlef = (s: string) => s.replace(/\u0627/g, '');
+    if (stripAlef(a) === stripAlef(b)) {
+      return true;
+    }
+    // Uthmani وٰ as Alef: e.g. ٱلصَّلَوٰةَ/الصلاة, ٱلزَّكَوٰةَ/الزكاة, ٱلۡحَيَوٰةَ/الحياة, ٱلرِّبَوٰاْ/الربا
+    const uthmaniWawAsAlef = a.replace(/\u0648(?=\u0647|\u062A|\u0627|$)/g, '\u0627');
+    if (stripAlef(uthmaniWawAsAlef) === stripAlef(b)) {
+      return true;
+    }
+  }
+
+  // Explicit Uthmani vs standard Arabic equivalents
+  if (a === 'بسم' && b === 'باسم') return true;
+  if (
+    (a === 'ابرهم' && b === 'ابراهيم') ||
+    (a.endsWith('ابرهم') && b === `${a.slice(0, -5)}ابراهيم`) ||
+    (a === 'ابرهيم' && b === 'ابراهيم') ||
+    (a.endsWith('ابرهيم') && b === `${a.slice(0, -6)}ابراهيم`)
+  ) {
+    return true;
+  }
+  if ((a === 'الرحمن' && b === 'الرحمان') || (a === 'الرحمان' && b === 'الرحمن')) {
+    return true;
+  }
+  if (a === 'الصلوه' && b === 'الصلاه') {
+    return true;
+  }
+  if (
+    (a === 'هولاء' || a === 'هاولاء') &&
+    (b === 'هولاء' || b === 'هاولاء')
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 function arabicWordSimilarityNormalized(
   a: string,
   b: string,
@@ -43,20 +91,7 @@ function arabicWordSimilarityNormalized(
   if (!a || !b) return 0;
   if (a === b) return 1;
 
-  // Accept Uthmani dagger-alif (\u0670) differences only when the Quranic word actually has \u0670
-  if (expectedHasDaggerAlif) {
-    const stripAlef = (s: string) => s.replace(/\u0627/g, '');
-    if (stripAlef(a) === stripAlef(b)) {
-      return 0.96;
-    }
-    const uthmaniWawAsAlef = a.replace(/\u0648(\u0647?)$/g, '\u0627$1');
-    if (stripAlef(uthmaniWawAsAlef) === stripAlef(b)) {
-      return 0.96;
-    }
-  }
-
-  // Handle بِسۡمِ -> باسم and Uthmani إِبۡرَٰهِـۧمَ -> ابراهيم
-  if ((a === 'بسم' && b === 'باسم') || (a === 'ابرهم' && b === 'ابراهيم')) {
+  if (isUthmaniOrthographicEquivalent(a, b, expectedHasDaggerAlif)) {
     return 0.96;
   }
 
@@ -65,9 +100,9 @@ function arabicWordSimilarityNormalized(
   const maxLen = m > n ? m : n;
   if (maxLen === 0) return 0;
 
-  // Fast length-difference bound: if words differ too much in length, skip full Levenshtein
+  // Fast length-difference bound: any consonant difference is capped at <= 0.65
   const lenDiff = m > n ? m - n : n - m;
-  if (maxLen <= 9 && lenDiff >= 4) {
+  if (lenDiff >= 4) {
     return Math.min(1 - lenDiff / maxLen, 0.65);
   }
 
@@ -91,7 +126,9 @@ function arabicWordSimilarityNormalized(
 
   const dist = dp[n];
   const rawSim = 1 - dist / maxLen;
-  if (dist >= 1 && maxLen <= 9) {
+  // Strict rule: ANY consonant difference (dist >= 1) on words of ANY length MUST return <= 0.65
+  // so it is always caught as 'wrong' and never falsely marked 'correct'.
+  if (dist >= 1) {
     return rawSim < 0.65 ? rawSim : 0.65;
   }
   return rawSim;
@@ -99,9 +136,10 @@ function arabicWordSimilarityNormalized(
 
 /**
  * Computes strict Quranic Arabic word similarity (0 to 1):
- * - Catches real 1-letter Hifz mistakes like قل vs قال, يعلمون vs تعلمون, عليم vs عظيم (< 0.72)
+ * - Catches real 1-letter Hifz mistakes on words of ANY length (<= 0.65, below the 0.72 match threshold)
  * - Accurately accepts genuine Uthmani vs standard Arabic ASR orthography differences:
- *   e.g., dagger alif (\u0670) in مَٰلِكِ/مالك, ٱلرَّحۡمَٰنِ/الرحمن, and Uthmani وٰ in ٱلصَّلَوٰةَ/الصلاة.
+ *   e.g., dagger alif (\u0670) in مَٰلِكِ/مالك, ٱلرَّحۡمَٰنِ/الرحمن, ٱلصَّلَوٰةَ/الصلاة,
+ *   بِسۡمِ/باسم, إِبۡرَٰهِـۧمَ/ابراهيم, and هَٰٓؤُلَآءِ/هؤلاء.
  */
 export function arabicWordSimilarity(expectedRaw: string, spokenRaw: string): number {
   return arabicWordSimilarityNormalized(
@@ -196,6 +234,16 @@ export function compareWordHarakat(
     return { isMatch: true };
   }
 
+  // Ignore unvoweled ASR orthography that only adds a lone trailing fathatan (e.g. أحداً / شيئاً)
+  const explicitSpkVowels = spk.filter((item) => isExplicitVowel(item.vowel)).length;
+  if (
+    spk.length >= 3 &&
+    explicitSpkVowels === 1 &&
+    spk[spk.length - 1].vowel === 'fathatan'
+  ) {
+    return { isMatch: true };
+  }
+
   // If lengths differ because of Uthmani dagger alif (\u0670) vs standard written Alef, strip unvoweled Alef
   if (exp.length !== spk.length && /\u0670/.test(expectedRaw)) {
     const stripSilentAlef = (arr: LetterWithHarakat[]) =>
@@ -230,6 +278,7 @@ export function compareWordHarakat(
 
   const lastExpIdx = exp.length - 1;
   const startsWithAl = exp.length >= 2 && exp[0].letter === '\u0627' && exp[1].letter === '\u0644';
+  const hasRichDiacritization = explicitSpkVowels >= 2 || spk.length <= 2;
 
   for (const pair of pairs) {
     const { exp: e, spk: s, expIdx } = pair;
@@ -253,13 +302,20 @@ export function compareWordHarakat(
       };
     }
 
-    // 2. Non-final sukun vs explicit vowel mismatch on clear consonants (excluding madd letters & lam)
+    // 2. Non-final sukun vs explicit vowel mismatch only on richly diacritized ASR output
     const isMaddOrLam =
       e.letter === '\u0627' ||
       e.letter === '\u0648' ||
       e.letter === '\u064A' ||
       e.letter === '\u0644';
-    if (!isLast && !isMaddOrLam && e.vowel !== null && s.vowel !== null && e.vowel !== s.vowel) {
+    if (
+      hasRichDiacritization &&
+      !isLast &&
+      !isMaddOrLam &&
+      e.vowel !== null &&
+      s.vowel !== null &&
+      e.vowel !== s.vowel
+    ) {
       if (
         (e.vowel === 'sukun' && isExplicitVowel(s.vowel)) ||
         (isExplicitVowel(e.vowel) && s.vowel === 'sukun')
@@ -277,6 +333,7 @@ export function compareWordHarakat(
 
 export function splitArabicWords(text: string): string[] {
   return text
+    .replace(/[\u2009\u200A]/g, '')
     .trim()
     .split(/\s+/)
     .map((w) => w.trim())
@@ -958,7 +1015,7 @@ export function evaluateRecitationDeterministic(
       const wasRepeated = repeatedAt.has(j - 1);
 
       if (sim >= 0.72) {
-        if (shouldCheckHarakat) {
+        if (shouldCheckHarakat && /[\u064B-\u0650]/.test(spoken)) {
           const harakatCheck = compareWordHarakat(expected, spoken);
           if (!harakatCheck.isMatch) {
             alignedWords[i - 1] = {

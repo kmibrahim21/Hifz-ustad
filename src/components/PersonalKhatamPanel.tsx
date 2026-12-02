@@ -7,6 +7,7 @@ import {
   Edit3,
   Flame,
   RotateCcw,
+  Sparkles,
   Target,
 } from 'lucide-react';
 import {
@@ -22,14 +23,19 @@ import type { KhatamGoalMode, PersonalKhatamState } from '../types/hifz';
 import {
   getLastNDaysKeys,
   getLocalDateKey,
-  getOffsetDateKey,
   toBnDigits,
 } from '../utils/bangla';
+import {
+  calculateKhatamStreak,
+  getActiveStreakMilestone,
+  type StreakMilestone,
+} from '../utils/khatamStreak';
 
 interface PersonalKhatamPanelProps {
   khatam: PersonalKhatamState;
   isLoggedIn?: boolean;
   onRequireLogin?: (reason: string) => void;
+  onCelebrateMilestone?: (milestone: StreakMilestone) => void;
   onJumpToRange: (para: number, surahId: number, ayahFrom: number, ayahTo: number) => void;
   onUpdateGoal: (goalMode: KhatamGoalMode, dailyGoal: number, weeklyGoal: number) => void;
   onUpdateReaderName: (name: string) => void;
@@ -40,20 +46,11 @@ interface PersonalKhatamPanelProps {
 const DAILY_GOAL_PRESETS = [10, 20, 30, 50];
 const WEEKLY_GOAL_PRESETS = [70, 140, 210, 350];
 
-function calculateKhatamStreak(dailyLog: Record<string, number>): number {
-  let streak = 0;
-  let offset = (dailyLog[getOffsetDateKey(0)] ?? 0) > 0 ? 0 : 1;
-  while ((dailyLog[getOffsetDateKey(offset)] ?? 0) > 0) {
-    streak++;
-    offset++;
-  }
-  return streak;
-}
-
 export function PersonalKhatamPanel({
   khatam,
   isLoggedIn = true,
   onRequireLogin,
+  onCelebrateMilestone,
   onJumpToRange,
   onUpdateGoal,
   onUpdateReaderName,
@@ -119,6 +116,10 @@ export function PersonalKhatamPanel({
   const streakDays = useMemo(
     () => calculateKhatamStreak(khatam.dailyLog),
     [khatam.dailyLog],
+  );
+  const activeMilestone = useMemo(
+    () => getActiveStreakMilestone(streakDays),
+    [streakDays],
   );
 
   const activeGoalTarget =
@@ -531,11 +532,22 @@ export function PersonalKhatamPanel({
               <span>আরো {toBnDigits(goalRemaining)} আয়াত বাকি</span>
             )}
 
-            <span className="inline-flex items-center gap-1 font-semibold text-[#9A5B13]">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[#9A5B13]">
               <Flame className="w-3.5 h-3.5 text-[#C99A3B]" />
               <span>
                 ধারা: {toBnDigits(streakDays)} দিন · সপ্তাহে {toBnDigits(weeklyActiveDays)}/৭ দিন
               </span>
+              {activeMilestone && onCelebrateMilestone && (
+                <button
+                  type="button"
+                  onClick={() => onCelebrateMilestone(activeMilestone)}
+                  title={`${toBnDigits(activeMilestone)} দিনের ধারা উদযাপন দেখুন`}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#FCF6E6] hover:bg-[#F6E8C3] border border-[#E5CE91] text-[#7A5912] text-[10px] font-bold transition-colors cursor-pointer"
+                >
+                  <Sparkles className="w-2.5 h-2.5 text-[#C99A3B]" />
+                  <span>{toBnDigits(activeMilestone)} দিন</span>
+                </button>
+              )}
             </span>
           </div>
         </div>

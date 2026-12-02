@@ -258,6 +258,56 @@ async function getTranscriber(): Promise<AutomaticSpeechRecognitionPipeline> {
   return transcriberPromise;
 }
 
+function trimSilenceAndCheckVoice(audio: Float32Array): {
+  trimmed: Float32Array;
+  activeSec: number;
+  peakRms: number;
+} {
+  const SAMPLE_RATE = 16000;
+  const FRAME_SIZE = 320; // 20ms frames at 16kHz
+  const SILENCE_RMS_THRESHOLD = 0.012;
+  const PAD_SAMPLES = Math.round(SAMPLE_RATE * 0.15);
+
+  const totalFrames = Math.floor(audio.length / FRAME_SIZE);
+  if (totalFrames === 0) {
+    return { trimmed: new Float32Array(0), activeSec: 0, peakRms: 0 };
+  }
+
+  let firstVoicedFrame = -1;
+  let lastVoicedFrame = -1;
+  let voicedFrames = 0;
+  let peakRms = 0;
+
+  for (let f = 0; f < totalFrames; f++) {
+    const offset = f * FRAME_SIZE;
+    let sumSq = 0;
+    for (let k = 0; k < FRAME_SIZE; k++) {
+      const s = audio[offset + k];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / FRAME_SIZE);
+    if (rms > peakRms) peakRms = rms;
+    if (rms >= SILENCE_RMS_THRESHOLD) {
+      if (firstVoicedFrame === -1) firstVoicedFrame = f;
+      lastVoicedFrame = f;
+      voicedFrames++;
+    }
+  }
+
+  const activeSec = (voicedFrames * FRAME_SIZE) / SAMPLE_RATE;
+  if (firstVoicedFrame === -1 || activeSec < 0.35 || peakRms < 0.015) {
+    return { trimmed: new Float32Array(0), activeSec, peakRms };
+  }
+
+  const startSample = Math.max(0, firstVoicedFrame * FRAME_SIZE - PAD_SAMPLES);
+  const endSample = Math.min(audio.length, (lastVoicedFrame + 1) * FRAME_SIZE + PAD_SAMPLES);
+  return {
+    trimmed: audio.slice(startSample, endSample),
+    activeSec,
+    peakRms,
+  };
+}
+
 self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
 
@@ -269,7 +319,8 @@ self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
       const detail = err instanceof Error ? err.message : String(err);
       self.postMessage({
         type: 'error',
-        error: 'কুরআন হরকত AI মডেল লোড করা যায়নি। ইন্টারনেট সংযোগ ও ফোনের মেমোরি পরীক্ষা করুন।',
+        error:
+          'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
         detail,
       });
     }
@@ -278,32 +329,41 @@ self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
 
   if (msg.type === 'transcribe') {
     try {
+      const { trimmed } = trimSilenceAndCheckVoice(msg.audio);
+      if (trimmed.length === 0) {
+        self.postMessage({
+          type: 'result',
+          id: msg.id,
+          text: '',
+        });
+        return;
+      }
+
       const asr = await getTranscriber();
-      const durationSec = msg.audio.length / 16000;
-      // Estimate tight max_new_tokens proportional to Arabic speech pace (~11 tok/s) to cut decoder time
-      const maxNewTokens = Math.max(28, Math.min(112, Math.ceil(durationSec * 11) + 6));
+      const durationSec = trimmed.length / 16000;
+
+      const strictOptions: Record<string, unknown> = {
+        language: 'arabic',
+        task: 'transcribe',
+        return_timestamps: false,
+        condition_on_previous_text: false,
+        no_repeat_ngram_size: 3,
+        max_new_tokens: 224,
+        ...(durationSec > 20 ? { chunk_length_s: 20, stride_length_s: 3 } : {}),
+      };
 
       let rawResult: unknown;
       try {
-        // Single-pass greedy decoding for <= 25s chunks avoids pipeline stride overhead
-        if (durationSec <= 25) {
-          rawResult = await asr(msg.audio, {
-            return_timestamps: false,
-            num_beams: 1,
-            do_sample: false,
-            max_new_tokens: maxNewTokens,
-          });
-        } else {
-          rawResult = await asr(msg.audio, {
-            chunk_length_s: 24,
-            stride_length_s: 3,
-            return_timestamps: false,
-            num_beams: 1,
-            do_sample: false,
-          });
-        }
+        rawResult = await asr(trimmed, strictOptions as Parameters<AutomaticSpeechRecognitionPipeline>[1]);
       } catch {
-        rawResult = await asr(msg.audio);
+        const safeOptions: Record<string, unknown> = {
+          return_timestamps: false,
+          condition_on_previous_text: false,
+          no_repeat_ngram_size: 3,
+          max_new_tokens: 224,
+          ...(durationSec > 20 ? { chunk_length_s: 20, stride_length_s: 3 } : {}),
+        };
+        rawResult = await asr(trimmed, safeOptions as Parameters<AutomaticSpeechRecognitionPipeline>[1]);
       }
 
       let text = '';
@@ -330,7 +390,8 @@ self.addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
       self.postMessage({
         type: 'transcribe-error',
         id: msg.id,
-        error: 'অফলাইন হরকত AI অডিও বিশ্লেষণ করতে পারেনি। আবার চেষ্টা করুন।',
+        error:
+          'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
         detail,
       });
     }

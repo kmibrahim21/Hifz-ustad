@@ -141,7 +141,7 @@ function ensureAsrWorker(): Worker {
     if (data.type === 'error') {
       const errMsg =
         data.message ||
-        'কুরআন AI মডেল লোড বা বিশ্লেষণ করতে সমস্যা হয়েছে। প্রয়োজনে দ্রুত মোডে ফিরে যান।';
+        'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।';
 
       if (data.id && pendingRequests.has(data.id)) {
         const entry = pendingRequests.get(data.id)!;
@@ -159,7 +159,8 @@ function ensureAsrWorker(): Worker {
 
   worker.addEventListener('error', () => {
     currentStatus = 'error';
-    currentError = 'ব্রাউজারে অফলাইন কুরআন AI চালু করা যায়নি।';
+    currentError =
+      'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।';
     loadPromise = null;
     for (const [id, entry] of pendingRequests.entries()) {
       pendingRequests.delete(id);
@@ -199,7 +200,12 @@ export function loadQuranAiModel(): Promise<void> {
       } else if (data.type === 'error' && !data.id) {
         worker.removeEventListener('message', handleOnce);
         loadPromise = null;
-        reject(new Error(data.message || 'কুরআন AI লোড ব্যর্থ হয়েছে।'));
+        reject(
+          new Error(
+            data.message ||
+              'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
+          ),
+        );
       }
     };
     worker.addEventListener('message', handleOnce);
@@ -223,7 +229,7 @@ export async function transcribeWithQuranAiWorker(audio16k: Float32Array): Promi
         pendingRequests.delete(id);
         reject(
           new Error(
-            'কুরআন AI বিশ্লেষণে অতিরিক্ত সময় লাগছে। ছোট আয়াত অংশ নিয়ে চেষ্টা করুন অথবা দ্রুত মোড ব্যবহার করুন।',
+            'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
           ),
         );
       }

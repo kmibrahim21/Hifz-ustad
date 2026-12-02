@@ -222,7 +222,8 @@ function ensureWorker(): Worker {
     if (data.type === 'error') {
       currentStatus = 'error';
       currentError =
-        data.error || 'কুরআন হরকত AI মডেল লোড করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।';
+        data.error ||
+        'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।';
       loadPromise = null;
       notifyListeners();
       return;
@@ -242,7 +243,10 @@ function ensureWorker(): Worker {
       if (pending) {
         pendingTranscriptions.delete(data.id);
         pending.reject(
-          new Error(data.error || 'অফলাইন হরকত AI অডিও বিশ্লেষণ করতে পারেনি।'),
+          new Error(
+            data.error ||
+              'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
+          ),
         );
       }
     }
@@ -250,7 +254,8 @@ function ensureWorker(): Worker {
 
   worker.addEventListener('error', () => {
     currentStatus = 'error';
-    currentError = 'আপনার ব্রাউজারে অফলাইন হরকত AI চালু করা যায়নি।';
+    currentError =
+      'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।';
     loadPromise = null;
     for (const [id, pending] of pendingTranscriptions.entries()) {
       pendingTranscriptions.delete(id);
@@ -289,7 +294,12 @@ export function loadQuranWhisperModel(): Promise<void> {
       } else if (data.type === 'error') {
         worker.removeEventListener('message', handleOnce);
         loadPromise = null;
-        reject(new Error(data.error || 'মডেল লোড ব্যর্থ হয়েছে।'));
+        reject(
+          new Error(
+            data.error ||
+              'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
+          ),
+        );
       }
     };
     worker.addEventListener('message', handleOnce);
@@ -479,7 +489,7 @@ export async function transcribePcm16kChunk(pcm16k: Float32Array): Promise<strin
         pendingTranscriptions.delete(id);
         reject(
           new Error(
-            'অফলাইন হরকত AI একটি অংশ বিশ্লেষণে বেশি সময় নিচ্ছে। ছোট অংশ নিয়ে আবার চেষ্টা করুন।',
+            'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
           ),
         );
       }
@@ -571,7 +581,9 @@ export class QuranWhisperLiveSession {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx && !precreatedAudioCtx) {
-      throw new Error('এই ব্রাউজারে Web Audio API সমর্থিত নয়।');
+      throw new Error(
+        'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
+      );
     }
 
     const ctx = precreatedAudioCtx ?? new AudioCtx!();

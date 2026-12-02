@@ -93,6 +93,56 @@ async function getAsrPipeline(): Promise<AutomaticSpeechRecognitionPipeline> {
   return asrPipelinePromise;
 }
 
+function trimSilenceAndCheckVoice(audio: Float32Array): {
+  trimmed: Float32Array;
+  activeSec: number;
+  peakRms: number;
+} {
+  const SAMPLE_RATE = 16000;
+  const FRAME_SIZE = 320; // 20ms frames at 16kHz
+  const SILENCE_RMS_THRESHOLD = 0.012;
+  const PAD_SAMPLES = Math.round(SAMPLE_RATE * 0.15); // ~150ms padding around voiced speech
+
+  const totalFrames = Math.floor(audio.length / FRAME_SIZE);
+  if (totalFrames === 0) {
+    return { trimmed: new Float32Array(0), activeSec: 0, peakRms: 0 };
+  }
+
+  let firstVoicedFrame = -1;
+  let lastVoicedFrame = -1;
+  let voicedFrames = 0;
+  let peakRms = 0;
+
+  for (let f = 0; f < totalFrames; f++) {
+    const offset = f * FRAME_SIZE;
+    let sumSq = 0;
+    for (let k = 0; k < FRAME_SIZE; k++) {
+      const s = audio[offset + k];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / FRAME_SIZE);
+    if (rms > peakRms) peakRms = rms;
+    if (rms >= SILENCE_RMS_THRESHOLD) {
+      if (firstVoicedFrame === -1) firstVoicedFrame = f;
+      lastVoicedFrame = f;
+      voicedFrames++;
+    }
+  }
+
+  const activeSec = (voicedFrames * FRAME_SIZE) / SAMPLE_RATE;
+  if (firstVoicedFrame === -1 || activeSec < 0.35 || peakRms < 0.015) {
+    return { trimmed: new Float32Array(0), activeSec, peakRms };
+  }
+
+  const startSample = Math.max(0, firstVoicedFrame * FRAME_SIZE - PAD_SAMPLES);
+  const endSample = Math.min(audio.length, (lastVoicedFrame + 1) * FRAME_SIZE + PAD_SAMPLES);
+  return {
+    trimmed: audio.slice(startSample, endSample),
+    activeSec,
+    peakRms,
+  };
+}
+
 self.addEventListener('message', async (event: MessageEvent<WorkerIncomingMessage>) => {
   const msg = event.data;
 
@@ -105,7 +155,8 @@ self.addEventListener('message', async (event: MessageEvent<WorkerIncomingMessag
       const detail = err instanceof Error ? err.message : String(err);
       self.postMessage({
         type: 'error',
-        message: 'কুরআন AI মডেল লোড করা যায়নি। ইন্টারনেট সংযোগ ও ফোনের মেমোরি পরীক্ষা করুন।',
+        message:
+          'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
         detail,
       });
     }
@@ -114,21 +165,43 @@ self.addEventListener('message', async (event: MessageEvent<WorkerIncomingMessag
 
   if (msg.type === 'transcribe') {
     try {
-      const asr = await getAsrPipeline();
-      const durationSec = msg.audio.length / 16000;
+      // 1. Lightweight Silence Trimmer & Voice Activity Check to stop Whisper hallucinating on silence/noise
+      const { trimmed } = trimSilenceAndCheckVoice(msg.audio);
+      if (trimmed.length === 0) {
+        self.postMessage({
+          type: 'result',
+          id: msg.id,
+          text: '',
+        });
+        return;
+      }
 
-      // Never pass expected ayah text or initial prompt so real Hifz mistakes are faithfully detected
+      const asr = await getAsrPipeline();
+      const durationSec = trimmed.length / 16000;
+
+      // 2. Strict anti-hallucination decoding options (never pass expected ayah text or initial prompt)
+      const strictOptions: Record<string, unknown> = {
+        language: 'arabic',
+        task: 'transcribe',
+        return_timestamps: false,
+        condition_on_previous_text: false,
+        no_repeat_ngram_size: 3,
+        max_new_tokens: 224,
+        ...(durationSec > 20 ? { chunk_length_s: 20, stride_length_s: 3 } : {}),
+      };
+
       let output: unknown;
-      if (durationSec > 25) {
-        output = await asr(msg.audio, {
-          chunk_length_s: 24,
-          stride_length_s: 4,
+      try {
+        output = await asr(trimmed, strictOptions as Parameters<AutomaticSpeechRecognitionPipeline>[1]);
+      } catch {
+        const safeOptions: Record<string, unknown> = {
           return_timestamps: false,
-        });
-      } else {
-        output = await asr(msg.audio, {
-          return_timestamps: false,
-        });
+          condition_on_previous_text: false,
+          no_repeat_ngram_size: 3,
+          max_new_tokens: 224,
+          ...(durationSec > 20 ? { chunk_length_s: 20, stride_length_s: 3 } : {}),
+        };
+        output = await asr(trimmed, safeOptions as Parameters<AutomaticSpeechRecognitionPipeline>[1]);
       }
 
       let text = '';
@@ -155,7 +228,8 @@ self.addEventListener('message', async (event: MessageEvent<WorkerIncomingMessag
       self.postMessage({
         type: 'error',
         id: msg.id,
-        message: 'কুরআন AI অডিও বিশ্লেষণ করতে পারেনি। প্রয়োজনে দ্রুত মোডে চেষ্টা করুন।',
+        message:
+          'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
         detail,
       });
     }

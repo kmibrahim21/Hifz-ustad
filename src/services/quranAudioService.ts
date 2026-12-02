@@ -37,9 +37,25 @@ function clearClipTimer(): void {
   }
 }
 
+const externalAudioStoppers = new Set<() => void>();
+
+export function registerExternalAudioStopper(stopper: () => void): () => void {
+  externalAudioStoppers.add(stopper);
+  return () => {
+    externalAudioStoppers.delete(stopper);
+  };
+}
+
 export function stopQuranAudio(): void {
   playToken++;
   clearClipTimer();
+  for (const stopExternal of externalAudioStoppers) {
+    try {
+      stopExternal();
+    } catch {
+      // ignore
+    }
+  }
   if (currentWebAudioSource) {
     try {
       currentWebAudioSource.onended = null;

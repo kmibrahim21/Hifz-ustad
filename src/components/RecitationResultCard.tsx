@@ -305,13 +305,9 @@ export function RecitationResultCard({
           <div>
             <p className="text-xs font-medium text-[#476357]">
               তিলাওয়াত মূল্যায়ন
-              {evaluation.source === 'quran-ai'
-                ? ' · কুরআন AI (অফলাইন)'
-                : evaluation.source === 'whisper-harakat'
-                  ? ' · উন্নত হরকত AI যাচাই'
-                  : evaluation.source === 'offline'
-                    ? ' · তাৎক্ষণিক যাচাই'
-                    : ' · এআই উস্তাদ যাচাই'}
+              {evaluation.source === 'quran-ai' || evaluation.source === 'whisper-harakat'
+                ? ' · অফলাইন এআই মোড'
+                : ' · নরমাল মোড'}
             </p>
             <div className="flex items-baseline gap-2 mt-1">
               <span className={`text-4xl sm:text-5xl font-bold tabular-nums ${scoreTone}`}>
@@ -415,6 +411,20 @@ export function RecitationResultCard({
           <Volume2 className="w-3.5 h-3.5 shrink-0" />
           <span>যেকোনো ভুল বা চিহ্নিত শব্দে ক্লিক করলে সঠিক উচ্চারণ ও আপনার পড়া শোনা যাবে।</span>
         </p>
+
+        {evaluation.transcribedArabic && evaluation.transcribedArabic.trim().length > 0 && (
+          <div className="mt-3 rounded-xl bg-white/85 border border-[#DDE7E2] px-3.5 py-2.5">
+            <p className="text-[11px] font-semibold text-[#476357] mb-1">
+              যা শোনা গেছে (শনাক্তকৃত তিলাওয়াত):
+            </p>
+            <p
+              dir="rtl"
+              className="font-quran text-lg sm:text-xl leading-relaxed text-[#17352A] text-right break-words"
+            >
+              {evaluation.transcribedArabic}
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Ayah-by-Ayah Word Breakdown & Bangla Feedback */}
@@ -524,7 +534,7 @@ export function RecitationResultCard({
                       >
                         <span>{w.expected}</span>
                         {w.spoken && (
-                          <span className="font-bangla text-[11px] leading-tight text-[#991B1B]">
+                          <span dir="rtl" className="font-quran text-sm leading-snug text-[#991B1B]">
                             ({w.spoken})
                           </span>
                         )}
@@ -755,7 +765,7 @@ export function RecitationResultCard({
                     {!evaluation.userAudioUrl &&
                       activeWordHere.word.status !== 'missed' && (
                         <p className="text-[11px] text-[#556E63]">
-                          নিজের আসল কণ্ঠ রেকর্ডসহ শুনতে চাইলে তিলাওয়াতের আগে &ldquo;কুরআন AI (অফলাইন)&rdquo; মোড চালু করে পড়ুন।
+                          নিজের আসল কণ্ঠ রেকর্ডসহ শুনতে চাইলে তিলাওয়াতের আগে &ldquo;অফলাইন এআই মোড&rdquo; বেছে নিয়ে পড়ুন।
                         </p>
                       )}
                   </div>

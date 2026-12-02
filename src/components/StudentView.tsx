@@ -4,8 +4,6 @@ import {
   BookOpenCheck,
   Calendar,
   CheckCircle2,
-  Cpu,
-  Download,
   Eye,
   EyeOff,
   Flame,
@@ -30,6 +28,7 @@ import {
 import { fetchVerifiedSurah } from '../services/quranService';
 import {
   encodePcm16kToWavBlob,
+  registerExternalAudioStopper,
   registerRecordedPcm16k,
   stopQuranAudio,
   unregisterRecordedPcm16k,
@@ -39,18 +38,13 @@ import {
   getSavedEngineMode,
   loadQuranAiModel,
   saveEngineMode,
-  subscribeQuranAiStatus,
   transcribeWithQuranAiWorker,
-  wasQuranAiPreviouslyCached,
-  type QuranAiModelStatus,
-  type QuranAiProgress,
   type RecitationEngineMode,
 } from '../services/quranAiService';
 import {
   buildNoiseFilterChain,
   ENHANCED_MIC_CONSTRAINTS,
   getWhisperState,
-  isLikelyLowMemoryDevice,
   QuranWhisperLiveSession,
 } from '../services/quranWhisperService';
 import { decodeBlobTo16kMonoFloat32 } from '../utils/audioResample';
@@ -83,6 +77,7 @@ import {
 import { PersonalKhatamPanel } from './PersonalKhatamPanel';
 import { RecitationResultCard } from './RecitationResultCard';
 import { WeeklyProgressChart } from './WeeklyProgressChart';
+import type { StreakMilestone } from '../utils/khatamStreak';
 
 const BISMILLAH_UTHMANI = 'بِسۡمِ ٱللَّهِ ٱلرَّحۡمَٰنِ ٱلرَّحِيمِ';
 const SCRIPT_STYLE_STORAGE_KEY = 'hifz_ustad_script_style_v1';
@@ -191,6 +186,7 @@ interface StudentViewProps {
   onUpdateKhatamReaderName?: (name: string) => void;
   onUpdateKhatamManualPosition?: (surahId: number, ayah: number) => void;
   onResetKhatam?: () => void;
+  onCelebrateMilestone?: (milestone: StreakMilestone) => void;
 }
 
 export function StudentView({
@@ -213,6 +209,7 @@ export function StudentView({
   onUpdateKhatamReaderName,
   onUpdateKhatamManualPosition,
   onResetKhatam,
+  onCelebrateMilestone,
 }: StudentViewProps) {
   const isKhatamMode = mode === 'khatam' && Boolean(khatamState);
   const hideMadrasaFeatures = personalMode || isKhatamMode;
@@ -252,26 +249,14 @@ export function StudentView({
   const [voiceLevel, setVoiceLevel] = useState<number>(0);
   const [isWebAudioActive, setIsWebAudioActive] = useState<boolean>(false);
 
-  // Dual Engine Mode: দ্রুত মোড (Web Speech API, 0 MB) vs কুরআন AI (অফলাইন, Whisper ONNX)
+  // Dual Engine Mode: নরমাল মোড (দ্রুত যাচাই) vs অফলাইন এআই মোড (উন্নত যাচাই)
   const [engineMode, setEngineMode] = useState<RecitationEngineMode>(() => getSavedEngineMode());
-  const [quranAiStatus, setQuranAiStatus] = useState<QuranAiModelStatus>(
-    () => getQuranAiState().status,
-  );
-  const [quranAiProgress, setQuranAiProgress] = useState<QuranAiProgress>(
-    () => getQuranAiState().progress,
-  );
-  const [quranAiError, setQuranAiError] = useState<string>(() => getQuranAiState().error);
-  const [evaluatingStageBn, setEvaluatingStageBn] = useState<string>('');
+  const [suggestOfflineAi, setSuggestOfflineAi] = useState<boolean>(false);
   const [liveChunkStats, setLiveChunkStats] = useState<{
     completed: number;
     pending: number;
   }>({ completed: 0, pending: 0 });
   const [quickStudentName, setQuickStudentName] = useState<string>('');
-  const lowMemoryDevice = useMemo(() => isLikelyLowMemoryDevice(), []);
-  const quranAiPreviouslyCached = useMemo(
-    () => wasQuranAiPreviouslyCached(),
-    [quranAiStatus],
-  );
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -295,6 +280,8 @@ export function StudentView({
   const speechErrorRef = useRef<string | null>(null);
   const hadSpeechResultRef = useRef<boolean>(false);
   const hadVoiceActivityRef = useRef<boolean>(false);
+  const usedOfflineAiFallbackRef = useRef<boolean>(false);
+  const evalSessionIdRef = useRef<number>(0);
 
   // Web Audio API acoustic measurement refs
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -331,6 +318,27 @@ export function StudentView({
     setPlayingMushafAyah(null);
     setLoadingMushafAyah(null);
   };
+
+  // Ensure Result Card / Qari audio playback stops any active Mushaf ayah audio cleanly
+  useEffect(() => {
+    return registerExternalAudioStopper(() => {
+      const audio = mushafAudioRef.current;
+      if (audio) {
+        audio.onplaying = null;
+        audio.onended = null;
+        audio.onerror = null;
+        try {
+          audio.pause();
+          audio.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        mushafAudioRef.current = null;
+      }
+      setPlayingMushafAyah(null);
+      setLoadingMushafAyah(null);
+    });
+  }, []);
 
   const handleToggleMushafAyahAudio = async (ayahNumber: number) => {
     stopQuranAudio();
@@ -433,36 +441,23 @@ export function StudentView({
 
   const surahMeta = useMemo(() => getSurahMeta(selectedSurahId), [selectedSurahId]);
 
+  // Silently prepare on-device AI in the background whenever অফলাইন এআই মোড is active
   useEffect(() => {
-    return subscribeQuranAiStatus((status, progress, err) => {
-      setQuranAiStatus(status);
-      setQuranAiProgress(progress);
-      setQuranAiError(err ?? '');
-    });
-  }, []);
-
-  // Only warm from browser cache automatically when previously cached; never trigger 100MB network download unprompted
-  useEffect(() => {
-    if (
-      engineMode === 'quran-ai' &&
-      wasQuranAiPreviouslyCached() &&
-      getQuranAiState().status === 'idle'
-    ) {
+    if (engineMode === 'quran-ai' && getQuranAiState().status !== 'ready') {
       void loadQuranAiModel().catch(() => {});
     }
   }, [engineMode]);
 
   const handleSelectEngineMode = (nextMode: RecitationEngineMode) => {
     if (isRecording || isEvaluating) return;
+    evalSessionIdRef.current++;
     setEngineMode(nextMode);
     saveEngineMode(nextMode);
     setErrorMsg('');
-  };
-
-  const handleDownloadQuranAi = () => {
-    if (isRecording || isEvaluating) return;
-    setErrorMsg('');
-    void loadQuranAiModel().catch(() => {});
+    setSuggestOfflineAi(false);
+    if (nextMode === 'quran-ai' && getQuranAiState().status !== 'ready') {
+      void loadQuranAiModel().catch(() => {});
+    }
   };
 
   // When entering Personal Khatam mode, automatically position Mushaf at the next unread ayahs
@@ -709,6 +704,7 @@ export function StudentView({
   }, [surahData, ayahFrom, ayahTo, surahMeta.totalVerses]);
 
   const handleParaChange = (paraNum: number) => {
+    evalSessionIdRef.current++;
     stopMushafAudio();
     setMushafAudioError('');
     setSelectedPara(paraNum);
@@ -724,6 +720,7 @@ export function StudentView({
   };
 
   const handleSurahChange = (surahId: number) => {
+    evalSessionIdRef.current++;
     stopMushafAudio();
     setMushafAudioError('');
     setSelectedSurahId(surahId);
@@ -736,6 +733,7 @@ export function StudentView({
   };
 
   const handleAyahFromChange = (val: number) => {
+    evalSessionIdRef.current++;
     stopMushafAudio();
     setMushafAudioError('');
     const nextFrom = Math.max(1, Math.min(val, surahMeta.totalVerses));
@@ -747,6 +745,7 @@ export function StudentView({
   };
 
   const handleAyahToChange = (val: number) => {
+    evalSessionIdRef.current++;
     stopMushafAudio();
     setMushafAudioError('');
     const nextTo = Math.max(ayahFrom, Math.min(val, surahMeta.totalVerses));
@@ -887,9 +886,11 @@ export function StudentView({
       return;
     }
 
+    const sessionId = ++evalSessionIdRef.current;
+    const useOfflineAi = engineMode === 'quran-ai' || usedOfflineAiFallbackRef.current;
     setIsEvaluating(true);
     setErrorMsg('');
-    setEvaluatingStageBn('তিলাওয়াত যাচাই করা হচ্ছে...');
+    setSuggestOfflineAi(false);
 
     try {
       const cleanTranscript = browserTranscript.trim();
@@ -901,37 +902,27 @@ export function StudentView({
       const allowLeadingBismillah =
         ayahFrom === 1 && selectedSurahId !== 1 && selectedSurahId !== 9;
 
-      // Path A: কুরআন AI (অফলাইন) — Mustanad/whisper-base-ar-quran-onnx via quranAsrWorker + audioResample
-      if (engineMode === 'quran-ai' && audioBlob && audioBlob.size > 400 && !cleanTranscript) {
+      // Path A: অফলাইন এআই মোড — on-device model prepared silently in the background
+      if (useOfflineAi && audioBlob && audioBlob.size > 400 && !cleanTranscript) {
         try {
-          setEvaluatingStageBn('অডিও রূপান্তর হচ্ছে (১৬ kHz)...');
           const pcm16k = await decodeBlobTo16kMonoFloat32(audioBlob);
+          if (sessionId !== evalSessionIdRef.current) return;
           if (pcm16k.length < 1600) {
-            setErrorMsg(
-              'কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন অথবা দ্রুত মোড ব্যবহার করুন।',
-            );
+            setErrorMsg('কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন।');
             setIsEvaluating(false);
             return;
           }
 
-          setEvaluatingStageBn(
-            getQuranAiState().status !== 'ready'
-              ? 'কুরআন AI (অফলাইন) লোড ও যাচাই হচ্ছে...'
-              : 'কুরআন AI (অফলাইন) তিলাওয়াত যাচাই করছে...',
-          );
           const quranAiArabic = (await transcribeWithQuranAiWorker(pcm16k)).trim();
-          if (!quranAiArabic) {
-            setErrorMsg(
-              'কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন অথবা দ্রুত মোড ব্যবহার করুন।',
-            );
+          if (sessionId !== evalSessionIdRef.current) return;
+          const quranAiWords = splitArabicWords(quranAiArabic);
+          if (!quranAiArabic || quranAiWords.length === 0) {
+            setErrorMsg('কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন।');
             setIsEvaluating(false);
             return;
           }
 
-          const spokenWordRanges = alignSpokenWordsToPcmRanges(
-            pcm16k,
-            splitArabicWords(quranAiArabic),
-          );
+          const spokenWordRanges = alignSpokenWordsToPcmRanges(pcm16k, quranAiWords);
           const wavBlob = encodePcm16kToWavBlob(pcm16k);
           const audioUrl = URL.createObjectURL(wavBlob);
           registerRecordedPcm16k(audioUrl, pcm16k);
@@ -954,7 +945,7 @@ export function StudentView({
               activeVoiceSeconds: activeVoiceMsRef.current / 1000,
               longestStretchSeconds: longestStretchMsRef.current / 1000,
               usedWebAudio: usedWebAudioRef.current,
-              spokenWordCount: splitArabicWords(quranAiArabic).length,
+              spokenWordCount: quranAiWords.length,
               targetAyahs: displayedAyahs,
             });
           }
@@ -962,27 +953,28 @@ export function StudentView({
           setSubmitted(false);
           setIsEvaluating(false);
           return;
-        } catch (err) {
-          const msg =
-            err instanceof Error
-              ? err.message
-              : 'অফলাইন কুরআন AI বিশ্লেষণে সমস্যা হয়েছে। প্রয়োজনে দ্রুত মোডে ফিরে যান।';
-          setErrorMsg(msg);
+        } catch {
+          if (sessionId !== evalSessionIdRef.current) return;
+          setErrorMsg(
+            'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
+          );
           setIsEvaluating(false);
           return;
         }
       }
 
-      // Path B: দ্রুত মোড (Browser Web Speech API ar-SA) or manual Arabic text
-      if (cleanTranscript.length > 0) {
-        const hasInputHarakat = /[\u064B-\u0650]/.test(cleanTranscript);
+      // Path B: নরমাল মোড or manual Arabic text
+      if (cleanTranscript.length > 0 && splitArabicWords(cleanTranscript).length > 0) {
+        const isManualText = recordingStartMsRef.current === 0;
+        const hasExplicitManualHarakat = isManualText && /[\u064E-\u0650]/.test(cleanTranscript);
         const audioPayload = await buildAudioPayloadForTranscript(audioBlob, cleanTranscript);
+        if (sessionId !== evalSessionIdRef.current) return;
         const result = evaluateRecitationDeterministic(
           displayedAyahs,
           cleanTranscript,
-          engineMode === 'quran-ai' ? 'quran-ai' : 'offline',
+          'offline',
           {
-            checkHarakat: engineMode === 'quran-ai' || hasInputHarakat,
+            checkHarakat: hasExplicitManualHarakat,
             spokenWordRanges: audioPayload.spokenWordRanges,
             allowLeadingBismillah,
           },
@@ -1007,7 +999,7 @@ export function StudentView({
         return;
       }
 
-      // Pure client-side fallback when SpeechRecognition produced no Arabic transcript (e.g., Firefox, restricted WebView, or network block)
+      // Clean non-technical fallback when normal mode produced no Arabic transcript
       const win = window as unknown as {
         SpeechRecognition?: unknown;
         webkitSpeechRecognition?: unknown;
@@ -1015,33 +1007,41 @@ export function StudentView({
       const hasSpeechApi = Boolean(win.SpeechRecognition || win.webkitSpeechRecognition);
       const errCode = speechErrorRef.current;
 
-      if (!hasSpeechApi) {
+      if (errCode === 'audio-capture' || errCode === 'not-allowed' || errCode === 'service-not-allowed') {
         setErrorMsg(
-          'এই ব্রাউজারে সরাসরি আরবি ভয়েস শনাক্তকরণ সমর্থিত নয়। অনুগ্রহ করে Android বা Desktop-এ Google Chrome ব্যবহার করুন, অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
+          'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
         );
-      } else if (errCode === 'network') {
+      } else if (
+        !hasSpeechApi ||
+        errCode === 'network' ||
+        hadVoiceActivityRef.current ||
+        activeVoiceMsRef.current >= 400
+      ) {
         setErrorMsg(
-          'ইন্টারনেট সংযোগ বা ব্রাউজারের স্পিচ সার্ভিসে সমস্যা হয়েছে। Android বা Desktop-এ Google Chrome ব্যবহার করুন অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
+          'এই ডিভাইসে নরমাল মোডে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে অফলাইন এআই মোড ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
         );
-      } else if (errCode === 'audio-capture' || errCode === 'not-allowed' || errCode === 'service-not-allowed') {
-        setErrorMsg(
-          'মাইক্রোফোন চালু করতে সমস্যা হয়েছে। অন্য অ্যাপ মাইক ব্যবহার করছে কিনা দেখুন ও Google Chrome-এ মাইকের অনুমতি দিন, অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
-        );
-      } else if (hadVoiceActivityRef.current || activeVoiceMsRef.current >= 400) {
-        setErrorMsg(
-          'মাইকে আপনার কণ্ঠ শোনা গেছে, কিন্তু এই ব্রাউজারে আরবি স্পিচ শনাক্তকরণ কাজ করেনি। সরাসরি Android বা Desktop-এ Google Chrome ব্যবহার করুন অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
-        );
+        setSuggestOfflineAi(true);
       } else {
-        setErrorMsg(
-          'কোনো আরবি তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে Google Chrome দিয়ে আবার পড়ুন অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
-        );
+        setErrorMsg('কোনো তিলাওয়াত শোনা যায়নি। মাইকের কাছে স্পষ্ট কণ্ঠে আবার পড়ুন।');
       }
       setShowManualInput(true);
     } catch {
-      setErrorMsg('তিলাওয়াত প্রক্রিয়া করতে সমস্যা হয়েছে। অনুগ্রহ করে Google Chrome-এ আবার চেষ্টা করুন অথবা নিচে আরবি লিখে যাচাই করুন।');
+      if (sessionId !== evalSessionIdRef.current) return;
+      if (useOfflineAi) {
+        setErrorMsg(
+          'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
+        );
+      } else {
+        setErrorMsg(
+          'এই ডিভাইসে নরমাল মোডে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে অফলাইন এআই মোড ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+        );
+        setSuggestOfflineAi(true);
+      }
       setShowManualInput(true);
     } finally {
-      setIsEvaluating(false);
+      if (sessionId === evalSessionIdRef.current) {
+        setIsEvaluating(false);
+      }
     }
   };
 
@@ -1182,14 +1182,6 @@ export function StudentView({
           whisperConfirmed = progress.confirmedTranscript;
           whisperInterim = progress.interimTranscript;
           renderLiveHybridText();
-
-          if (manualStopRef.current) {
-            setEvaluatingStageBn(
-              progress.pendingChunks > 1
-                ? `শেষ ${toBnDigits(progress.pendingChunks)}টি অংশ যাচাই হচ্ছে...`
-                : 'শেষ অংশ যাচাই হচ্ছে...',
-            );
-          }
         },
         () => {
           // If companion SpeechRecognition silenced the hardware mic, drop companion only
@@ -1311,6 +1303,8 @@ export function StudentView({
     speechErrorRef.current = null;
     hadSpeechResultRef.current = false;
     hadVoiceActivityRef.current = false;
+    usedOfflineAiFallbackRef.current = false;
+    evalSessionIdRef.current++;
     recordingStartMsRef.current = Date.now();
     activeVoiceMsRef.current = 0;
     currentStretchMsRef.current = 0;
@@ -1341,10 +1335,9 @@ export function StudentView({
       }
     };
 
-    // 0. Optional On-Device কুরআন AI (অফলাইন) Mode:
-    // Record audio via cross-browser MediaRecorder alongside Web Audio API pace/Madd monitor,
-    // and ensure the ONNX Whisper worker starts warming up cleanly.
+    // 0. অফলাইন এআই মোড: record audio via MediaRecorder while model prepares silently in the background
     if (engineMode === 'quran-ai') {
+      setSuggestOfflineAi(false);
       if (getQuranAiState().status !== 'ready') {
         void loadQuranAiModel().catch(() => {});
       }
@@ -1353,7 +1346,7 @@ export function StudentView({
       if (recorded) return;
 
       setErrorMsg(
-        'মাইক্রোফোনের অনুমতি পাওয়া যায়নি। ব্রাউজার সেটিংস থেকে মাইক অনুমতি দিন অথবা দ্রুত মোড ব্যবহার করুন।',
+        'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
       );
       setShowManualInput(true);
       return;
@@ -1394,26 +1387,44 @@ export function StudentView({
           } catch {
             // ignore
           }
-          const startFallback =
-            getWhisperState().status === 'ready'
-              ? startWhisperLiveCapture()
-              : startMediaRecorderFallback();
-          void startFallback.then((started) => {
-            if (!started && !manualStopRef.current) {
-              manualStopRef.current = true;
-              setIsRecording(false);
-              if (timerRef.current) {
-                window.clearInterval(timerRef.current);
-                timerRef.current = null;
+          // Only fall back to recording if on-device AI is already ready; otherwise inform immediately
+          if (getQuranAiState().status === 'ready') {
+            usedOfflineAiFallbackRef.current = true;
+            void startMediaRecorderFallback().then((started) => {
+              if (!started && !manualStopRef.current) {
+                usedOfflineAiFallbackRef.current = false;
+                manualStopRef.current = true;
+                setIsRecording(false);
+                if (timerRef.current) {
+                  window.clearInterval(timerRef.current);
+                  timerRef.current = null;
+                }
+                setErrorMsg(
+                  'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
+                );
+                setShowManualInput(true);
               }
-              setErrorMsg(
-                errCode === 'network'
-                  ? 'স্পিচ সার্ভিসে সংযোগ পাওয়া যায়নি। Google Chrome ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।'
-                  : 'মাইক্রোফোন চালু করা যায়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
-              );
-              setShowManualInput(true);
-            }
-          });
+            });
+            return;
+          }
+
+          manualStopRef.current = true;
+          setIsRecording(false);
+          if (timerRef.current) {
+            window.clearInterval(timerRef.current);
+            timerRef.current = null;
+          }
+          if (errCode === 'audio-capture' || errCode === 'not-allowed') {
+            setErrorMsg(
+              'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
+            );
+          } else {
+            setErrorMsg(
+              'এই ডিভাইসে নরমাল মোডে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে অফলাইন এআই মোড ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+            );
+            setSuggestOfflineAi(true);
+          }
+          setShowManualInput(true);
         };
 
         const launchRecognizer = () => {
@@ -1487,7 +1498,7 @@ export function StudentView({
           rec.onerror = (ev) => {
             if (ev.error === 'no-speech') {
               setVoiceLevel(14);
-              if (!hadSpeechResultRef.current && getWhisperState().status === 'ready') {
+              if (!hadSpeechResultRef.current && getQuranAiState().status === 'ready') {
                 switchFromSpeechToFallback('no-speech', rec);
               }
               return;
@@ -1502,7 +1513,7 @@ export function StudentView({
               }
               stopWebAudioMonitor();
               setErrorMsg(
-                'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। ব্রাউজার থেকে মাইক অনুমতি দিন অথবা নিচের বিকল্প ব্যবহার করুন।',
+                'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
               );
               setShowManualInput(true);
               setIsRecording(false);
@@ -1599,7 +1610,7 @@ export function StudentView({
           setRecordingSeconds((s) => s + 1);
         }, 1000);
 
-        // If mobile SpeechRecognition stalls silently with 0 words for 4.5s and offline Whisper is ready, seamlessly fail over
+        // If mobile SpeechRecognition stalls silently with 0 words for 4.5s and offline AI is ready, seamlessly fail over
         if (isMobileDevice) {
           speechNoResultTimerRef.current = window.setTimeout(() => {
             speechNoResultTimerRef.current = null;
@@ -1607,7 +1618,7 @@ export function StudentView({
               !manualStopRef.current &&
               !switchedToFallback &&
               !hadSpeechResultRef.current &&
-              getWhisperState().status === 'ready'
+              getQuranAiState().status === 'ready'
             ) {
               switchFromSpeechToFallback('no-speech', recognitionRef.current ?? undefined);
             }
@@ -1619,17 +1630,18 @@ export function StudentView({
       }
     }
 
-    // 2. If Web Speech API is unavailable (e.g. Firefox / restricted iOS WebView):
-    // Use local Whisper session ONLY if already ready, otherwise show friendly Chrome notice + open manual input.
-    if (getWhisperState().status === 'ready') {
-      const prewarmedCtx = createPrewarmedAudioCtx();
-      const whisperFallbackOk = await startWhisperLiveCapture(prewarmedCtx);
-      if (whisperFallbackOk) return;
+    // 2. If Web Speech API is unavailable: use offline AI if already ready, otherwise guide to Offline AI / manual input.
+    if (getQuranAiState().status === 'ready') {
+      usedOfflineAiFallbackRef.current = true;
+      const recorded = await startMediaRecorderFallback();
+      if (recorded) return;
+      usedOfflineAiFallbackRef.current = false;
     }
 
     setErrorMsg(
-      'এই ব্রাউজারে সরাসরি আরবি ভয়েস শনাক্তকরণ সমর্থিত নয় (Firefox বা সীমাবদ্ধ WebView)। অনুগ্রহ করে Android বা Desktop-এ Google Chrome ব্যবহার করুন, অথবা নিচের বক্সে আরবি লিখে যাচাই করুন।',
+      'এই ডিভাইসে নরমাল মোডে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে অফলাইন এআই মোড ব্যবহার করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
     );
+    setSuggestOfflineAi(true);
     setShowManualInput(true);
   };
 
@@ -1662,7 +1674,6 @@ export function StudentView({
       }
       setIsEvaluating(true);
       setErrorMsg('');
-      setEvaluatingStageBn('শেষ অংশ যাচাই হচ্ছে...');
       void liveSession
         .stopAndFinalizeWithAudio()
         .then(({ transcript: finalTranscript, pcm16k, chunkSegments }) => {
@@ -1712,12 +1723,10 @@ export function StudentView({
           setSubmitted(false);
           setIsEvaluating(false);
         })
-        .catch((err) => {
-          const msg =
-            err instanceof Error
-              ? err.message
-              : 'অফলাইন হরকত AI বিশ্লেষণে সমস্যা হয়েছে। আবার চেষ্টা করুন।';
-          setErrorMsg(msg);
+        .catch(() => {
+          setErrorMsg(
+            'এই মুহূর্তে অফলাইন এআই মোডে যাচাই করা যায়নি। আবার চেষ্টা করুন অথবা নরমাল মোড ব্যবহার করুন।',
+          );
           setIsEvaluating(false);
         });
       return;
@@ -1735,7 +1744,7 @@ export function StudentView({
           void runEvaluation(blob, transcriptRef.current);
         });
       };
-      const safetyTimer = window.setTimeout(finalize, 350);
+      const safetyTimer = window.setTimeout(finalize, 650);
       activeRec.onend = () => {
         window.clearTimeout(safetyTimer);
         finalize();
@@ -2066,6 +2075,7 @@ export function StudentView({
           khatam={khatamState}
           isLoggedIn={isLoggedIn}
           onRequireLogin={onRequireLogin}
+          onCelebrateMilestone={onCelebrateMilestone}
           onJumpToRange={handleJumpToKhatamRange}
           onUpdateGoal={(gMode, daily, weekly) =>
             onUpdateKhatamGoal?.(gMode, daily, weekly)
@@ -2481,11 +2491,11 @@ export function StudentView({
                   ) : (
                     <p className="text-xs sm:text-sm text-[#4C665B] text-center py-2 leading-relaxed">
                       {engineMode === 'quran-ai'
-                        ? 'অফলাইন কুরআন AI-এর জন্য অডিও রেকর্ড হচ্ছে — থামানোর পর তিলাওয়াত যাচাই হবে।'
+                        ? 'অফলাইন এআই মোডে তিলাওয়াত শোনা হচ্ছে — শেষ করে লাল বাটনে চাপ দিন।'
                         : liveCaptureMode === 'recorder'
-                          ? 'অডিও রেকর্ড হচ্ছে (এই ব্রাউজারে তাৎক্ষণিক লাইভ লেখা সাপোর্ট করছে না; থামানোর পর যাচাই হবে)। লাইভ লেখা পেতে Google Chrome ব্যবহার করুন অথবা কুরআন AI (অফলাইন) মোড বেছে নিন।'
+                          ? 'তিলাওয়াত শোনা হচ্ছে — শেষ করে লাল বাটনে চাপ দিন।'
                           : liveCaptureMode === 'whisper'
-                            ? 'শুনছি... কথা বলার ~১–২ সেকেন্ড পর থেকেই আরবি লেখা এখানে উঠতে থাকবে।'
+                            ? 'শুনছি... স্পষ্ট কণ্ঠে তিলাওয়াত করুন, আরবি লেখা এখানে উঠতে থাকবে।'
                             : 'শুনছি... আপনি যা বলছেন তা লাইভ এখানে আরবিতে লেখা উঠবে।'}
                     </p>
                   )}
@@ -2493,151 +2503,58 @@ export function StudentView({
               </div>
             )}
 
-            {/* Compact Dual-Mode Verification Engine Toggle */}
+            {/* Sleek 2-Mode Segmented Toggle */}
             {!isRecording && (
-              <div className="mb-4 p-3.5 rounded-xl bg-[#F4F8F5] border border-[#D4E2DB] text-left space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-1.5 text-xs font-bold text-[#0B3D2E]">
-                    <Cpu className="w-3.5 h-3.5 shrink-0" />
-                    <span>যাচাই মোড বেছে নিন</span>
-                  </span>
-                  {engineMode === 'quran-ai' && quranAiStatus === 'ready' && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803D] bg-[#EAF7EF] border border-[#BBF7D0] px-2 py-0.5 rounded-md">
-                      <CheckCircle2 className="w-3 h-3 shrink-0" />
-                      <span>কুরআন AI প্রস্তুত (অফলাইন)</span>
-                    </span>
-                  )}
-                </div>
-
-                <div
-                  className="grid grid-cols-2 gap-2"
-                  role="radiogroup"
-                  aria-label="তিলাওয়াত যাচাই মোড"
+              <div
+                className="mb-4 p-1 rounded-xl bg-[#EEF4F0] border border-[#D8E5DE] grid grid-cols-2 gap-1"
+                role="radiogroup"
+                aria-label="তিলাওয়াত যাচাই মোড"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={engineMode === 'fast'}
+                  disabled={isRecording || isEvaluating}
+                  onClick={() => handleSelectEngineMode('fast')}
+                  className={`min-h-[48px] px-3 py-1.5 rounded-lg text-center transition-all duration-200 cursor-pointer disabled:opacity-60 flex flex-col items-center justify-center ${
+                    engineMode === 'fast'
+                      ? 'bg-[#0B3D2E] text-white shadow-xs'
+                      : 'text-[#17352A] hover:bg-white/70'
+                  }`}
                 >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={engineMode === 'fast'}
-                    disabled={isRecording || isEvaluating}
-                    onClick={() => handleSelectEngineMode('fast')}
-                    className={`min-h-[54px] px-2.5 py-2 rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-60 ${
-                      engineMode === 'fast'
-                        ? 'bg-[#0B3D2E] text-white border-[#0B3D2E] shadow-xs'
-                        : 'bg-white text-[#17352A] border-[#C9D8D0] hover:bg-[#EDF4F0]'
+                  <span className="text-xs sm:text-sm font-bold leading-tight">নরমাল মোড</span>
+                  <span
+                    className={`text-[11px] mt-0.5 leading-tight ${
+                      engineMode === 'fast' ? 'text-[#E8D7A8]' : 'text-[#556E63]'
                     }`}
                   >
-                    <span className="block text-xs sm:text-sm font-bold leading-tight">
-                      দ্রুত মোড
-                    </span>
-                    <span
-                      className={`block text-[11px] mt-0.5 leading-tight ${
-                        engineMode === 'fast' ? 'text-[#E8D7A8]' : 'text-[#556E63]'
-                      }`}
-                    >
-                      তাৎক্ষণিক · ০ MB ডাউনলোড
-                    </span>
-                  </button>
+                    দ্রুত যাচাই
+                  </span>
+                </button>
 
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={engineMode === 'quran-ai'}
-                    disabled={isRecording || isEvaluating}
-                    onClick={() => handleSelectEngineMode('quran-ai')}
-                    className={`min-h-[54px] px-2.5 py-2 rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-60 ${
-                      engineMode === 'quran-ai'
-                        ? 'bg-[#0B3D2E] text-white border-[#0B3D2E] shadow-xs'
-                        : 'bg-white text-[#17352A] border-[#C9D8D0] hover:bg-[#EDF4F0]'
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={engineMode === 'quran-ai'}
+                  disabled={isRecording || isEvaluating}
+                  onClick={() => handleSelectEngineMode('quran-ai')}
+                  className={`min-h-[48px] px-3 py-1.5 rounded-lg text-center transition-all duration-200 cursor-pointer disabled:opacity-60 flex flex-col items-center justify-center ${
+                    engineMode === 'quran-ai'
+                      ? 'bg-[#0B3D2E] text-white shadow-xs'
+                      : 'text-[#17352A] hover:bg-white/70'
+                  }`}
+                >
+                  <span className="text-xs sm:text-sm font-bold leading-tight">
+                    অফলাইন এআই মোড
+                  </span>
+                  <span
+                    className={`text-[11px] mt-0.5 leading-tight ${
+                      engineMode === 'quran-ai' ? 'text-[#E8D7A8]' : 'text-[#556E63]'
                     }`}
                   >
-                    <span className="block text-xs sm:text-sm font-bold leading-tight">
-                      কুরআন AI (অফলাইন)
-                    </span>
-                    <span
-                      className={`block text-[11px] mt-0.5 leading-tight ${
-                        engineMode === 'quran-ai' ? 'text-[#E8D7A8]' : 'text-[#556E63]'
-                      }`}
-                    >
-                      সকল ব্রাউজার · হরকত ও অফলাইন
-                    </span>
-                  </button>
-                </div>
-
-                {engineMode === 'quran-ai' && quranAiStatus === 'idle' && (
-                  <div className="pt-1 space-y-2">
-                    <p className="text-[11px] text-[#4C665B] leading-relaxed">
-                      একবার ডাউনলোড করলে পরবর্তীতে ইন্টারনেট ছাড়াই যেকোনো ব্রাউজারে (Chrome,
-                      Firefox, Safari) কুরআন তিলাওয়াত যাচাই করা যাবে।
-                    </p>
-                    <button
-                      type="button"
-                      disabled={isRecording || isEvaluating}
-                      onClick={handleDownloadQuranAi}
-                      className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
-                    >
-                      <Download className="w-3.5 h-3.5 shrink-0" />
-                      <span>
-                        {quranAiPreviouslyCached
-                          ? 'কুরআন AI চালু করুন (ক্যাশকৃত)'
-                          : 'কুরআন AI ডাউনলোড করুন (~১০০ MB)'}
-                      </span>
-                    </button>
-                  </div>
-                )}
-
-                {engineMode === 'quran-ai' && quranAiStatus === 'loading' && (
-                  <div className="space-y-1.5 pt-1">
-                    <div className="flex items-center justify-between text-xs font-semibold text-[#0B3D2E] tabular-nums">
-                      <span className="inline-flex items-center gap-1.5">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                        <span>কুরআন AI লোড হচ্ছে... {toBnDigits(quranAiProgress.progress)}%</span>
-                      </span>
-                    </div>
-                    <div
-                      className="w-full h-2 rounded-full bg-[#DCE7E1] overflow-hidden"
-                      role="progressbar"
-                      aria-valuenow={quranAiProgress.progress}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-label="কুরআন AI ডাউনলোড অগ্রগতি"
-                    >
-                      <div
-                        className="h-full rounded-full bg-[#C99A3B] transition-all duration-200"
-                        style={{ width: `${Math.max(4, quranAiProgress.progress)}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {engineMode === 'quran-ai' && quranAiStatus === 'error' && (
-                  <div className="p-2.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] space-y-2">
-                    <p className="text-xs text-[#991B1B] font-medium">
-                      {quranAiError || 'কুরআন AI লোড করা যায়নি।'}
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={handleDownloadQuranAi}
-                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#0B3D2E] text-white text-xs font-semibold cursor-pointer"
-                      >
-                        আবার চেষ্টা করুন
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSelectEngineMode('fast')}
-                        className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[#C6D5CD] bg-white hover:bg-[#EEF4F0] text-[#17352A] text-xs font-semibold cursor-pointer"
-                      >
-                        দ্রুত মোডে ফিরে যান
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {lowMemoryDevice && engineMode === 'quran-ai' && quranAiStatus !== 'ready' && (
-                  <p className="text-[11px] text-[#9A5B13]">
-                    কম RAM-এর ফোনে ধীর মনে হলে দ্রুত মোড ব্যবহার করুন।
-                  </p>
-                )}
+                    উন্নত যাচাই
+                  </span>
+                </button>
               </div>
             )}
 
@@ -2677,7 +2594,7 @@ export function StudentView({
                 className="w-full min-h-[48px] px-4 py-2.5 rounded-xl font-bold text-base sm:text-lg text-white bg-[#C62828] hover:bg-[#B71C1C] active:scale-[0.99] transition-all disabled:opacity-50 cursor-pointer"
               >
                 {isEvaluating
-                  ? evaluatingStageBn || 'তিলাওয়াত যাচাই করা হচ্ছে...'
+                  ? 'তিলাওয়াত যাচাই করা হচ্ছে...'
                   : isRecording
                     ? `তিলাওয়াত থামান (${formattedTimer})`
                     : 'তিলাওয়াত শুরু করো'}
@@ -2718,7 +2635,16 @@ export function StudentView({
                     onClick={() => handleSelectEngineMode('fast')}
                     className="min-h-[36px] px-3 py-1 rounded-lg border border-[#FCA5A5] bg-white hover:bg-[#FEF2F2] text-[#991B1B] text-xs font-semibold cursor-pointer"
                   >
-                    দ্রুত মোডে ফিরে যান
+                    নরমাল মোডে যান
+                  </button>
+                )}
+                {engineMode === 'fast' && suggestOfflineAi && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectEngineMode('quran-ai')}
+                    className="min-h-[36px] px-3 py-1 rounded-lg bg-[#0B3D2E] hover:bg-[#093024] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    অফলাইন এআই মোডে যান
                   </button>
                 )}
               </div>

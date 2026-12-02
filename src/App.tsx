@@ -16,6 +16,7 @@ import {
   type CloudSyncStatus,
 } from './components/Header';
 import { HelpGuide } from './components/HelpGuide';
+import { StreakCelebration } from './components/StreakCelebration';
 import { StudentView, type PracticePreset } from './components/StudentView';
 import { TeacherView } from './components/TeacherView';
 import {
@@ -56,6 +57,10 @@ import type {
   Student,
 } from './types/hifz';
 import { getLocalDateKey } from './utils/bangla';
+import {
+  claimStreakMilestoneCelebration,
+  type StreakMilestone,
+} from './utils/khatamStreak';
 
 const PENDING_LOGIN_ROLE_KEY = 'hifz_ustad_pending_role_v1';
 
@@ -101,6 +106,10 @@ export default function App() {
   const [authModalPrompt, setAuthModalPrompt] = useState<string | null>(null);
   const [savingProfile, setSavingProfile] = useState<boolean>(false);
   const [authModalError, setAuthModalError] = useState<string | null>(null);
+  const [celebrationState, setCelebrationState] = useState<{
+    milestone: StreakMilestone | null;
+    triggerId: number;
+  }>({ milestone: null, triggerId: 0 });
 
   const hydratedUidRef = useRef<string | null>(null);
   const suppressNextAutoSaveRef = useRef<boolean>(false);
@@ -137,6 +146,29 @@ export default function App() {
     }
     return activeTab === 'teacher' ? 'teacher' : 'student';
   })();
+
+  const triggerStreakCelebration = useCallback((milestone: StreakMilestone) => {
+    setCelebrationState((prev) => ({
+      milestone,
+      triggerId: prev.triggerId + 1,
+    }));
+  }, []);
+
+  const dismissStreakCelebration = useCallback(() => {
+    setCelebrationState((prev) => ({
+      ...prev,
+      milestone: null,
+    }));
+  }, []);
+
+  // Automatically celebrate 7-day (confetti) and 30-day (fireworks) Personal Khatam streaks once per streak cycle
+  useEffect(() => {
+    if (!isLoggedIn || profileState.accountType !== 'personal') return;
+    const claimed = claimStreakMilestoneCelebration(khatamState.dailyLog);
+    if (claimed) {
+      triggerStreakCelebration(claimed);
+    }
+  }, [isLoggedIn, profileState.accountType, khatamState.dailyLog, triggerStreakCelebration]);
 
   const buildCurrentPayload = useCallback(
     (
@@ -986,6 +1018,7 @@ export default function App() {
             onUpdateKhatamReaderName={handleUpdateKhatamReaderName}
             onUpdateKhatamManualPosition={handleUpdateKhatamManualPosition}
             onResetKhatam={handleResetKhatam}
+            onCelebrateMilestone={triggerStreakCelebration}
           />
         )}
 
@@ -1041,6 +1074,12 @@ export default function App() {
         }}
         onSelectRoleAndLogin={(role) => void handleSelectRoleAndLogin(role)}
         onSaveProfile={(data) => void handleSaveProfile(data)}
+      />
+
+      <StreakCelebration
+        milestone={celebrationState.milestone}
+        triggerId={celebrationState.triggerId}
+        onDismiss={dismissStreakCelebration}
       />
     </div>
   );
