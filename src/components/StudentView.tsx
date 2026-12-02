@@ -61,8 +61,10 @@ import type {
 } from '../types/hifz';
 import {
   alignSpokenWordsToPcmRanges,
+  arabicWordSimilarity,
   buildAcousticAnalysis,
   evaluateRecitationDeterministic,
+  normalizeArabicWord,
   splitArabicWords,
   type WordAudioRange,
 } from '../utils/arabicAlign';
@@ -111,6 +113,78 @@ function loadSavedFontStep(): number {
   } catch {
     return 1;
   }
+}
+
+/**
+ * Cleanly appends a restarted mobile/desktop SpeechRecognition chunk while
+ * removing duplicated overlap words emitted across recognizer restart boundaries
+ * without swallowing genuine intentional repetitions within a phrase.
+ */
+function appendDedupedSpeechChunk(
+  accumulated: string,
+  incoming: string,
+  lastCommittedChunk: string,
+  isMobile: boolean,
+): string {
+  const accTrim = accumulated.trim();
+  const incTrim = incoming.trim();
+  if (!incTrim) return accTrim;
+  if (!accTrim) return incTrim;
+
+  const accWords = accTrim.split(/\s+/).filter(Boolean);
+  const incWords = incTrim.split(/\s+/).filter(Boolean);
+  if (incWords.length === 0) return accTrim;
+
+  const accNorm = accWords.map((w) => normalizeArabicWord(w));
+  const incNorm = incWords.map((w) => normalizeArabicWord(w));
+
+  // Skip exact full-chunk replay emitted by mobile recognizers right after restart
+  if (lastCommittedChunk.trim() && incWords.length >= 2) {
+    const lastNorm = lastCommittedChunk
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((w) => normalizeArabicWord(w));
+    if (
+      lastNorm.length === incNorm.length &&
+      lastNorm.every((w, i) => w.length > 0 && w === incNorm[i])
+    ) {
+      return accTrim;
+    }
+  }
+
+  // Remove multi-word suffix/prefix overlap across restart boundary
+  const maxOverlap = Math.min(5, accNorm.length, incNorm.length);
+  for (let k = maxOverlap; k >= 2; k--) {
+    let matches = true;
+    for (let i = 0; i < k; i++) {
+      const a = accNorm[accNorm.length - k + i];
+      const b = incNorm[i];
+      if (!a || a !== b) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      const remainder = incWords.slice(k).join(' ').trim();
+      return remainder ? `${accTrim} ${remainder}` : accTrim;
+    }
+  }
+
+  // On mobile restart, also trim a single replayed boundary word when followed by new words
+  if (
+    isMobile &&
+    incWords.length >= 2 &&
+    accNorm.length >= 1 &&
+    incNorm[0] &&
+    incNorm[0] === accNorm[accNorm.length - 1] &&
+    incNorm[0] !== incNorm[1]
+  ) {
+    const remainder = incWords.slice(1).join(' ').trim();
+    return remainder ? `${accTrim} ${remainder}` : accTrim;
+  }
+
+  return `${accTrim} ${incTrim}`;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -269,6 +343,8 @@ export function StudentView({
   const lastUserAudioUrlRef = useRef<string | null>(null);
   const liveWhisperSessionRef = useRef<QuranWhisperLiveSession | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const speechOnFinalEndRef = useRef<(() => void) | null>(null);
+  const speechInstanceRunningRef = useRef<boolean>(false);
   const companionStopFnRef = useRef<(() => void) | null>(null);
   const transcriptRef = useRef<string>('');
   const manualStopRef = useRef<boolean>(false);
@@ -703,6 +779,68 @@ export function StudentView({
     const safeTo = Math.max(safeFrom, Math.min(ayahTo, surahMeta.totalVerses));
     return surahData.verses.filter((v) => v.number >= safeFrom && v.number <= safeTo);
   }, [surahData, ayahFrom, ayahTo, surahMeta.totalVerses]);
+
+  // Real-time Tarteel-style live word highlighting in Mushaf while reciting in Normal Mode
+  const liveMatchedWordKeys = useMemo(() => {
+    const matched = new Set<string>();
+    if (!isRecording || engineMode !== 'fast' || !liveTranscript.trim() || displayedAyahs.length === 0) {
+      return matched;
+    }
+
+    const targets: Array<{ key: string; raw: string; norm: string }> = [];
+    for (const ayah of displayedAyahs) {
+      const words = ayah.text.trim().split(/\s+/).filter(Boolean);
+      words.forEach((word, wIdx) => {
+        targets.push({
+          key: `${ayah.number}-${wIdx}`,
+          raw: word,
+          norm: normalizeArabicWord(word),
+        });
+      });
+    }
+    if (targets.length === 0) return matched;
+
+    let spokenWords = splitArabicWords(liveTranscript);
+    if (spokenWords.length === 0) return matched;
+
+    // Tolerate optional leading Bismillah when starting at Ayah 1 (except Surah 1 & 9)
+    if (ayahFrom === 1 && selectedSurahId !== 1 && selectedSurahId !== 9) {
+      const bismillahNorm = ['بسم', 'الله', 'الرحمن', 'الرحيم'];
+      let bMatched = 0;
+      for (let i = 0; i < Math.min(4, spokenWords.length); i++) {
+        const sn = normalizeArabicWord(spokenWords[i]);
+        if (sn === bismillahNorm[i] || (i === 0 && (sn === 'باسم' || sn === 'بسم'))) {
+          bMatched++;
+        } else {
+          break;
+        }
+      }
+      if (bMatched >= 2) {
+        spokenWords = spokenWords.slice(bMatched);
+      }
+    }
+
+    let cursor = 0;
+    for (const spoken of spokenWords) {
+      if (cursor >= targets.length) break;
+      const sn = normalizeArabicWord(spoken);
+      if (!sn) continue;
+      const maxLookahead = Math.min(targets.length - 1, cursor + 4);
+      for (let j = cursor; j <= maxLookahead; j++) {
+        const target = targets[j];
+        if (
+          (target.norm && target.norm === sn) ||
+          arabicWordSimilarity(target.raw, spoken) >= 0.78
+        ) {
+          matched.add(target.key);
+          cursor = j + 1;
+          break;
+        }
+      }
+    }
+
+    return matched;
+  }, [isRecording, engineMode, liveTranscript, displayedAyahs, ayahFrom, selectedSurahId]);
 
   const handleParaChange = (paraNum: number) => {
     evalSessionIdRef.current++;
@@ -1478,7 +1616,7 @@ export function StudentView({
       }
     };
 
-    // 0. অফলাইন এআই মোড: record audio via single-stream MediaRecorder while on-device model prepares silently
+    // 0. অফলাইন এআই মোড: record audio via single-stream MediaRecorder while local Wav2Vec2-CTC model prepares silently
     if (engineMode === 'quran-ai') {
       setSuggestOfflineAi(false);
       if (getQuranAiState().status !== 'ready') {
@@ -1495,22 +1633,12 @@ export function StudentView({
       return;
     }
 
-    // 1. নরমাল মোড: record cleanly with a single MediaRecorder stream (+ shared visual voice level monitor)
-    //    No duplicate mic streams! On stop, sends compact 16kHz WAV to /api/transcribe with automatic Tier 4 fallback.
+    // 1. নরমাল মোড — PRIMARY: Honest acoustic-first Browser SpeechRecognition (ar-SA)
+    //    NEVER opens a concurrent MediaRecorder / getUserMedia stream so mic contention & dropped words cannot happen.
     setSuggestOfflineAi(false);
-    const normalRecStatus = await startMediaRecorderFallback();
-    if (normalRecStatus === 'ok') {
-      return;
-    }
-    if (normalRecStatus === 'denied') {
-      setErrorMsg(
-        'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
-      );
-      setShowManualInput(true);
-      return;
-    }
+    speechOnFinalEndRef.current = null;
+    speechInstanceRunningRef.current = false;
 
-    // 2. Fallback for rare browsers without MediaRecorder: Browser SpeechRecognition (ar-SA)
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
       webkitSpeechRecognition?: new () => SpeechRecognitionLike;
@@ -1521,14 +1649,21 @@ export function StudentView({
       try {
         setLiveCaptureMode('speech');
         let accumulatedFinal = '';
+        let lastCommittedChunk = '';
         let switchedToFallback = false;
         let fastEmptyRestarts = 0;
         let sessionStartedAt = Date.now();
 
-        const abortSpeechSession = (errCode: string, activeRec?: SpeechRecognitionLike) => {
+        const switchSpeechToCloudRecorderFallback = (
+          errCode: string,
+          activeRec?: SpeechRecognitionLike,
+        ) => {
           if (switchedToFallback || manualStopRef.current) return;
           speechErrorRef.current = errCode;
           switchedToFallback = true;
+          speechInstanceRunningRef.current = false;
+          speechOnFinalEndRef.current = null;
+
           if (speechRestartTimerRef.current) {
             window.clearTimeout(speechRestartTimerRef.current);
             speechRestartTimerRef.current = null;
@@ -1538,29 +1673,49 @@ export function StudentView({
             speechNoResultTimerRef.current = null;
           }
           recognitionRef.current = null;
-          stopWebAudioMonitor();
           try {
             activeRec?.abort?.();
           } catch {
             // ignore
           }
-          manualStopRef.current = true;
-          setIsRecording(false);
-          if (timerRef.current) {
-            window.clearInterval(timerRef.current);
-            timerRef.current = null;
-          }
-          if (errCode === 'audio-capture' || errCode === 'not-allowed') {
+
+          // Permission denied: inform user immediately without starting MediaRecorder
+          if (errCode === 'not-allowed') {
+            manualStopRef.current = true;
+            setIsRecording(false);
+            if (timerRef.current) {
+              window.clearInterval(timerRef.current);
+              timerRef.current = null;
+            }
             setErrorMsg(
               'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
             );
-          } else {
-            setErrorMsg(
-              'এই ডিভাইসে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
-            );
-            setSuggestOfflineAi(true);
+            setShowManualInput(true);
+            return;
           }
-          setShowManualInput(true);
+
+          // Seamlessly switch to MediaRecorder -> /api/transcribe (Wit.ai -> Groq -> CF AI) -> local CTC fallback
+          void startMediaRecorderFallback().then((recStatus) => {
+            if (recStatus !== 'ok' && !manualStopRef.current) {
+              manualStopRef.current = true;
+              setIsRecording(false);
+              if (timerRef.current) {
+                window.clearInterval(timerRef.current);
+                timerRef.current = null;
+              }
+              if (recStatus === 'denied') {
+                setErrorMsg(
+                  'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
+                );
+              } else {
+                setErrorMsg(
+                  'এই ডিভাইসে ভয়েস শনাক্ত করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন অথবা নিচে আরবি লিখে যাচাই করুন।',
+                );
+                setSuggestOfflineAi(true);
+              }
+              setShowManualInput(true);
+            }
+          });
         };
 
         const launchRecognizer = () => {
@@ -1606,7 +1761,6 @@ export function StudentView({
               }
             }
             sessionFinal = currentFinal;
-            const confirmed = `${accumulatedFinal}${currentFinal}`.trim();
             const liveInterim = interim.trim();
             sessionLatest = `${currentFinal}${interim}`.trim();
 
@@ -1616,7 +1770,16 @@ export function StudentView({
               setVoiceLevel(liveInterim ? 75 : 48);
             }
 
-            const combined = [confirmed, liveInterim].filter(Boolean).join(' ');
+            const confirmed = appendDedupedSpeechChunk(
+              accumulatedFinal,
+              currentFinal,
+              lastCommittedChunk,
+              isMobileDevice,
+            );
+            const combined = liveInterim
+              ? appendDedupedSpeechChunk(confirmed, liveInterim, lastCommittedChunk, isMobileDevice)
+              : confirmed;
+
             if (combined || !transcriptRef.current) {
               transcriptRef.current = combined;
               setLiveConfirmedTranscript(confirmed);
@@ -1631,14 +1794,14 @@ export function StudentView({
               return;
             }
             if (ev.error === 'not-allowed') {
-              abortSpeechSession('not-allowed', rec);
+              switchSpeechToCloudRecorderFallback('not-allowed', rec);
               return;
             }
             if (ev.error === 'aborted') {
               fastEmptyRestarts++;
               const maxAbortedRestarts = isMobileDevice ? 4 : 2;
               if (fastEmptyRestarts >= maxAbortedRestarts && !hadSpeechResultRef.current) {
-                abortSpeechSession('aborted', rec);
+                switchSpeechToCloudRecorderFallback('aborted', rec);
               }
               return;
             }
@@ -1648,57 +1811,76 @@ export function StudentView({
               ev.error === 'language-not-supported' ||
               ev.error === 'audio-capture'
             ) {
-              abortSpeechSession(ev.error, rec);
+              switchSpeechToCloudRecorderFallback(ev.error, rec);
             }
           };
 
           rec.onend = () => {
+            speechInstanceRunningRef.current = false;
             const committedChunk = sessionFinal.trim() || sessionLatest.trim();
             sessionFinal = '';
             sessionLatest = '';
 
             if (committedChunk) {
               fastEmptyRestarts = 0;
-              accumulatedFinal = `${accumulatedFinal}${committedChunk} `;
-              const preserved = accumulatedFinal.trim();
-              transcriptRef.current = preserved;
-              setLiveConfirmedTranscript(preserved);
+              accumulatedFinal = appendDedupedSpeechChunk(
+                accumulatedFinal,
+                committedChunk,
+                lastCommittedChunk,
+                isMobileDevice,
+              );
+              lastCommittedChunk = committedChunk;
+              transcriptRef.current = accumulatedFinal;
+              setLiveConfirmedTranscript(accumulatedFinal);
               setLiveInterimTranscript('');
-              setLiveTranscript(preserved);
+              setLiveTranscript(accumulatedFinal);
             } else if (Date.now() - sessionStartedAt < 800) {
               fastEmptyRestarts++;
             }
 
-            const maxFastRestarts = isMobileDevice ? 5 : 3;
-            if (fastEmptyRestarts >= maxFastRestarts && !hadSpeechResultRef.current) {
-              abortSpeechSession(speechErrorRef.current || 'service-not-allowed', rec);
+            // If the user already pressed Stop, commit is now complete -> notify finalize immediately!
+            if (manualStopRef.current) {
+              const onFinalEnd = speechOnFinalEndRef.current;
+              speechOnFinalEndRef.current = null;
+              onFinalEnd?.();
               return;
             }
 
-            if (!manualStopRef.current && !switchedToFallback) {
-              if (isMobileDevice) {
-                if (speechRestartTimerRef.current) {
-                  window.clearTimeout(speechRestartTimerRef.current);
-                }
-                speechRestartTimerRef.current = window.setTimeout(() => {
-                  speechRestartTimerRef.current = null;
-                  try {
-                    launchRecognizer();
-                  } catch {
-                    abortSpeechSession('service-not-allowed', rec);
-                  }
-                }, 50);
-              } else {
+            if (switchedToFallback) return;
+
+            const maxFastRestarts = isMobileDevice ? 5 : 3;
+            if (fastEmptyRestarts >= maxFastRestarts && !hadSpeechResultRef.current) {
+              switchSpeechToCloudRecorderFallback(
+                speechErrorRef.current || 'service-not-allowed',
+                rec,
+              );
+              return;
+            }
+
+            if (isMobileDevice) {
+              if (speechRestartTimerRef.current) {
+                window.clearTimeout(speechRestartTimerRef.current);
+              }
+              speechRestartTimerRef.current = window.setTimeout(() => {
+                speechRestartTimerRef.current = null;
+                if (manualStopRef.current || switchedToFallback) return;
                 try {
                   launchRecognizer();
                 } catch {
-                  abortSpeechSession('service-not-allowed', rec);
+                  switchSpeechToCloudRecorderFallback('service-not-allowed', rec);
                 }
+              }, 50);
+            } else {
+              try {
+                launchRecognizer();
+              } catch {
+                switchSpeechToCloudRecorderFallback('service-not-allowed', rec);
               }
             }
           };
 
           rec.start();
+          speechInstanceRunningRef.current = true;
           recognitionRef.current = rec;
         };
 
@@ -1709,8 +1891,22 @@ export function StudentView({
         }, 1000);
         return;
       } catch {
-        // Fall through to manual input notice
+        // Fall through to MediaRecorder + cloud/local fallback if SpeechRecognition constructor fails
       }
+    }
+
+    // 2. Fallback ONLY when Browser SpeechRecognition is unavailable:
+    //    Single-stream MediaRecorder -> 16kHz WAV -> /api/transcribe (Wit.ai -> Groq -> CF AI) -> local CTC fallback
+    const fallbackRecStatus = await startMediaRecorderFallback();
+    if (fallbackRecStatus === 'ok') {
+      return;
+    }
+    if (fallbackRecStatus === 'denied') {
+      setErrorMsg(
+        'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। অনুগ্রহ করে মাইকের অনুমতি দিন অথবা নিচে আরবি লিখে যাচাই করুন।',
+      );
+      setShowManualInput(true);
+      return;
     }
 
     setErrorMsg(
@@ -1809,17 +2005,21 @@ export function StudentView({
     const activeRec = recognitionRef.current;
     if (activeRec) {
       let finished = false;
-      const passiveBlobPromise = stopPassiveDesktopRecorder();
       const finalize = () => {
         if (finished) return;
         finished = true;
+        speechOnFinalEndRef.current = null;
         recognitionRef.current = null;
-        void passiveBlobPromise.then((blob) => {
-          void runEvaluation(blob, transcriptRef.current);
-        });
+        void runEvaluation(null, transcriptRef.current);
       };
-      const safetyTimer = window.setTimeout(finalize, 650);
-      activeRec.onend = () => {
+
+      if (!speechInstanceRunningRef.current) {
+        finalize();
+        return;
+      }
+
+      const safetyTimer = window.setTimeout(finalize, 1200);
+      speechOnFinalEndRef.current = () => {
         window.clearTimeout(safetyTimer);
         finalize();
       };
@@ -2973,7 +3173,30 @@ export function StudentView({
                               dir="rtl"
                               className={`${fontClass} ${fontSizeClass} text-[#0E241C] text-right flex-1 min-w-0`}
                             >
-                              {ayah.text}{' '}
+                              {isRecording && engineMode === 'fast'
+                                ? ayah.text
+                                    .trim()
+                                    .split(/\s+/)
+                                    .filter(Boolean)
+                                    .map((word, wIdx) => {
+                                      const isLiveMatched = liveMatchedWordKeys.has(
+                                        `${ayah.number}-${wIdx}`,
+                                      );
+                                      return (
+                                        <span key={`${ayah.number}-w-${wIdx}`}>
+                                          <span
+                                            className={
+                                              isLiveMatched
+                                                ? 'bg-[#15803D]/15 text-[#0B3D2E] rounded px-0.5 transition-colors duration-150'
+                                                : 'transition-colors duration-150'
+                                            }
+                                          >
+                                            {word}
+                                          </span>{' '}
+                                        </span>
+                                      );
+                                    })
+                                : `${ayah.text} `}
                               <span className="text-[#B88A2E] text-[0.82em] select-none">
                                 ﴿{toArabicDigits(ayah.number)}﴾
                               </span>

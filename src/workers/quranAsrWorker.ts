@@ -1,6 +1,7 @@
 import { env, pipeline, type AutomaticSpeechRecognitionPipeline } from '@huggingface/transformers';
 
-const MODEL_ID = 'Mustanad/whisper-base-ar-quran-onnx';
+// Frame-synchronous Wav2Vec2-CTC Quran model with full Arabic harakat — cannot auto-fill skipped words
+const MODEL_ID = 'mostafanewir70/quran-recitation-ctc-onnx';
 
 // Download quantized ONNX model once from Hugging Face Hub and store in browser cache for offline use
 env.allowLocalModels = false;
@@ -81,7 +82,7 @@ async function getAsrPipeline(): Promise<AutomaticSpeechRecognitionPipeline> {
     fileProgress.clear();
     asrPipelinePromise = (
       pipeline('automatic-speech-recognition', MODEL_ID, {
-        dtype: 'q8',
+        dtype: 'q4',
         device: 'wasm',
         progress_callback: handleProgress,
       }) as Promise<AutomaticSpeechRecognitionPipeline>
@@ -165,7 +166,7 @@ self.addEventListener('message', async (event: MessageEvent<WorkerIncomingMessag
 
   if (msg.type === 'transcribe') {
     try {
-      // 1. Lightweight Silence Trimmer & Voice Activity Check to stop Whisper hallucinating on silence/noise
+      // 1. Silence Trimmer & Voice Activity Check so pure silence returns empty string
       const { trimmed } = trimSilenceAndCheckVoice(msg.audio);
       if (trimmed.length === 0) {
         self.postMessage({
@@ -179,30 +180,14 @@ self.addEventListener('message', async (event: MessageEvent<WorkerIncomingMessag
       const asr = await getAsrPipeline();
       const durationSec = trimmed.length / 16000;
 
-      // 2. Strict anti-hallucination decoding options (never pass expected ayah text or initial prompt)
-      const strictOptions: Record<string, unknown> = {
-        language: 'arabic',
-        task: 'transcribe',
-        return_timestamps: false,
-        condition_on_previous_text: false,
-        no_repeat_ngram_size: 3,
-        max_new_tokens: 224,
-        ...(durationSec > 20 ? { chunk_length_s: 20, stride_length_s: 3 } : {}),
-      };
-
-      let output: unknown;
-      try {
-        output = await asr(trimmed, strictOptions as Parameters<AutomaticSpeechRecognitionPipeline>[1]);
-      } catch {
-        const safeOptions: Record<string, unknown> = {
-          return_timestamps: false,
-          condition_on_previous_text: false,
-          no_repeat_ngram_size: 3,
-          max_new_tokens: 224,
-          ...(durationSec > 20 ? { chunk_length_s: 20, stride_length_s: 3 } : {}),
-        };
-        output = await asr(trimmed, safeOptions as Parameters<AutomaticSpeechRecognitionPipeline>[1]);
-      }
+      // 2. Wav2Vec2-CTC inference — NEVER pass Whisper-only options (language, task, etc.)
+      const output: unknown =
+        durationSec > 18
+          ? await asr(trimmed, {
+              chunk_length_s: 15,
+              stride_length_s: 2,
+            } as Parameters<AutomaticSpeechRecognitionPipeline>[1])
+          : await asr(trimmed);
 
       let text = '';
       if (Array.isArray(output)) {

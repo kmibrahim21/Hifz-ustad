@@ -372,21 +372,21 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
   }
   const audioBytes = extracted.bytes;
 
-  // 3. Tier 1 — Groq (whisper-large-v3-turbo)
-  const groqKey = env.GROQ_API_KEY?.trim();
-  if (groqKey) {
-    const groqText = await transcribeWithGroq(audioBytes, groqKey);
-    if (groqText) {
-      return jsonResponse({ text: groqText, provider: 'groq' }, 200, origin);
-    }
-  }
-
-  // 4. Tier 2 — Meta Wit.ai (Arabic, <= 20s / <= 660 KB)
+  // 3. Tier 1 — Meta Wit.ai (Arabic acoustic STT, <= 20s / <= 660 KB; does not auto-fill skipped Quran words)
   const witToken = env.WIT_AI_TOKEN?.trim();
   if (witToken && audioBytes.byteLength <= WIT_MAX_AUDIO_BYTES) {
     const witText = await transcribeWithWit(audioBytes, witToken);
     if (witText) {
       return jsonResponse({ text: witText, provider: 'wit' }, 200, origin);
+    }
+  }
+
+  // 4. Tier 2 — Groq (whisper-large-v3-turbo)
+  const groqKey = env.GROQ_API_KEY?.trim();
+  if (groqKey) {
+    const groqText = await transcribeWithGroq(audioBytes, groqKey);
+    if (groqText) {
+      return jsonResponse({ text: groqText, provider: 'groq' }, 200, origin);
     }
   }
 
@@ -398,6 +398,6 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     }
   }
 
-  // 6. All cloud tiers unavailable -> signal frontend for Tier 4 (Browser / On-Device) fallback
+  // 6. All cloud tiers unavailable -> signal frontend for local fallback
   return jsonResponse({ fallback: true, error: 'CLOUD_UNAVAILABLE' }, 503, origin);
 }
